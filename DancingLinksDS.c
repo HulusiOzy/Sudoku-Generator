@@ -227,10 +227,10 @@ int main(void) {
     sudoku_generate(full);
     int clues = sudoku_create_puzzle(full, puzzle);
 
-    printf("Full:\n");
-    pretty(full);
-    printf("\nPuzzle (%d clues):\n", clues);
-    pretty(puzzle);
+//    printf("Full:\n");
+//    pretty(full);
+//    printf("\nPuzzle (%d clues):\n", clues);
+//    pretty(puzzle);
     for (int i = 0; i < 81; i++)
         putchar(puzzle[i/9][i%9] ? '0' + puzzle[i/9][i%9] : '.');
     putchar('\n');
