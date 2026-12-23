@@ -1,0 +1,154 @@
+namespace sudoku
+
+fn format_grid(g: [u8; 81]) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity(82u64)
+    for i in 0u64..81u64 {
+        let v = g[i]
+        if v == 0u8 {
+            b.push_byte(46u8) // '.'
+        } else {
+            b.push_byte(48u8 + v)
+        }
+    }
+    b.push_byte(10u8)
+    b.to_str()?
+}
+
+fn fmt_rate(count: u64, dt_ns: u64) -> str {
+    let dt_ms_x10 = dt_ns / 100000u64
+    let whole_ms = dt_ms_x10 / 10u64
+    let frac_ms = dt_ms_x10 % 10u64
+    let per_sec = if dt_ns > 0u64 { (count * 1000000000u64) / dt_ns } else { 0u64 }
+    "${count} in ${whole_ms}.${frac_ms} ms -> ${per_sec}/sec"
+}
+
+fn bench_worker_bitmask(seed: u64, count: u64) -> u64 {
+    let t = Tables.build()
+    let rng = Rng.from_seed(seed)
+    let tc: u64 = 0u64
+    for _ in 0u64..count {
+        let full = bitmask_generate_full(t, mut rng)
+        let (_, clues) = bitmask_create_minimal_puzzle(t, full, mut rng)
+        tc = tc + clues
+    }
+    tc
+}
+
+pub fn run_bench() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t = Tables.build()
+    let tpl = Dlx.new_template()
+
+    // 1. Single-threaded Blood DLX (flat arrays, zero unsafe)
+    let rng1 = Rng.from_seed(42u64)
+    let n_dlx_full: u64 = 10000u64
+    let t0 = std.perf.now_ns()
+    let sink: u64 = 0u64
+    for _ in 0u64..n_dlx_full {
+        let full = dlx_generate_full(tpl, mut rng1)
+        sink = sink + full[0u64].to_u64()
+    }
+    let t1 = std.perf.now_ns()
+    let _ = sink.black_box()
+    std.sys.Stdio.write_out("[1T] Blood DLX Full grids:      ${fmt_rate(n_dlx_full, t1 - t0)}\n")?
+
+    let n_dlx_puz: u64 = 2000u64
+    let tc1: u64 = 0u64
+    let t2 = std.perf.now_ns()
+    for _ in 0u64..n_dlx_puz {
+        let full = dlx_generate_full(tpl, mut rng1)
+        let (_, clues) = dlx_create_puzzle(tpl, full, mut rng1)
+        tc1 = tc1 + clues
+    }
+    let t3 = std.perf.now_ns()
+    let avg1_x10 = (tc1 * 10u64) / n_dlx_puz
+    std.sys.Stdio.write_out("[1T] Blood DLX Minimal puzzles: ${fmt_rate(n_dlx_puz, t3 - t2)} | avg clues=${avg1_x10 / 10u64}.${avg1_x10 % 10u64}\n")?
+
+    // 2. Single-threaded Blood Bitmask + Propagation + Batch-Dig
+    let rng2 = Rng.from_seed(42u64)
+    let n_bm_full: u64 = 50000u64
+    let t4 = std.perf.now_ns()
+    let sink2: u64 = 0u64
+    for _ in 0u64..n_bm_full {
+        let full = bitmask_generate_full(t, mut rng2)
+        sink2 = sink2 + full[0u64].to_u64()
+    }
+    let t5 = std.perf.now_ns()
+    let _ = sink2.black_box()
+    std.sys.Stdio.write_out("[1T] Blood Bitmask Full grids:  ${fmt_rate(n_bm_full, t5 - t4)}\n")?
+
+    let n_bm_puz: u64 = 10000u64
+    let tc2: u64 = 0u64
+    let verified: u64 = 0u64
+    let t6 = std.perf.now_ns()
+    for i in 0u64..n_bm_puz {
+        let full = bitmask_generate_full(t, mut rng2)
+        let (puz, clues) = bitmask_create_minimal_puzzle(t, full, mut rng2)
+        tc2 = tc2 + clues
+        if i < 200u64 && bitmask_is_unique(t, puz) {
+            verified = verified + 1u64
+        }
+    }
+    let t7 = std.perf.now_ns()
+    let avg2_x10 = (tc2 * 10u64) / n_bm_puz
+    std.sys.Stdio.write_out("[1T] Blood Bitmask Puzzles:     ${fmt_rate(n_bm_puz, t7 - t6)} | avg clues=${avg2_x10 / 10u64}.${avg2_x10 % 10u64} | verified=${verified}/200\n")?
+
+    // 3. Multi-threaded Blood Bitmask (PoolTasks across all hardware threads)
+    let width = std.tasks.Tasks.width()
+    let per_worker: u64 = 5000u64
+    let seeds = Vec.with_capacity<u64>(width)
+    for w in 0u64..width {
+        seeds.push(1000u64 + w * 7919u64)
+    }
+    let t8 = std.perf.now_ns()
+    let totals = std.tasks.par_map(seeds) { s => bench_worker_bitmask(s, per_worker) }
+    let t9 = std.perf.now_ns()
+    let mt_tc: u64 = 0u64
+    for v in totals { mt_tc = mt_tc + v }
+    let mt_total = width * per_worker
+    let mt_avg_x10 = (mt_tc * 10u64) / mt_total
+    std.sys.Stdio.write_out("[${width}T] Blood Bitmask Puzzles:    ${fmt_rate(mt_total, t9 - t8)} | avg clues=${mt_avg_x10 / 10u64}.${mt_avg_x10 % 10u64}\n")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() > 0u64 && args[0u64] == "--bench" {
+        provide { std.tasks.PoolTasks } {
+            run_bench()?
+        }
+        return
+    }
+    let t = Tables.build()
+    let rng = Rng.from_seed(std.perf.now_ns())
+    let full = bitmask_generate_full(t, mut rng)
+    let (puzzle, _) = bitmask_create_minimal_puzzle(t, full, mut rng)
+    std.sys.Stdio.write_out(format_grid(puzzle)?)?
+}
+
+test "bitmask generates valid unique minimal puzzle" {
+    let t = Tables.build()
+    let rng = Rng.from_seed(67890u64)
+    let full = bitmask_generate_full(t, mut rng)
+    assert bitmask_is_unique(t, full)
+    let (puz, clues) = bitmask_create_minimal_puzzle(t, full, mut rng)
+    assert clues >= 17u64 && clues <= 35u64
+    assert bitmask_is_unique(t, puz)
+    // Verify minimality: removing any surviving clue breaks uniqueness
+    for i in 0u64..81u64 {
+        if puz[i] != 0u8 {
+            let test_puz = puz
+            test_puz[i] = 0u8
+            assert !bitmask_is_unique(t, test_puz)
+        }
+    }
+}
+
+test "dlx generates valid unique minimal puzzle" {
+    let t = Tables.build()
+    let tpl = Dlx.new_template()
+    let rng = Rng.from_seed(12345u64)
+    let full = dlx_generate_full(tpl, mut rng)
+    assert bitmask_is_unique(t, full)
+    let (puz, clues) = dlx_create_puzzle(tpl, full, mut rng)
+    assert clues >= 17u64 && clues <= 35u64
+    assert bitmask_is_unique(t, puz)
+}

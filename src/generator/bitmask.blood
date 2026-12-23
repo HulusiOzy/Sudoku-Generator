@@ -1,0 +1,475 @@
+namespace sudoku
+
+// High-speed Bitmask + Constraint-Propagation + Batch-Dig Sudoku generator in safe Blood.
+// Design choices for zero-slop max performance:
+//   - Power-of-two fixed arrays ([u16; 128], [u16; 32]) + bitmask indexing (& 127, & 31)
+//     so Blood/LLVM statically eliminates every hot-loop bounds check with zero unsafe.
+//   - Board is NOT @derive(Copy): parameters borrow by pointer (zero implicit copies),
+//     and explicit .clone() runs only when branching.
+//   - 81-bit unsolved cell bitset (unsolved_lo, unsolved_hi): MRV only visits remaining
+//     unsolved cells via trailing_zeros() instead of scanning all 81 cells.
+//   - Branchless once/twice bitwise hidden-single + contradiction scan across dirty units only.
+//   - Exact batch-prefix binary search + incremental kept_board + forbid-digit propagation.
+
+pub struct Tables {
+    cell_row: [u8; 128]
+    cell_col: [u8; 128]
+    cell_box: [u8; 128]
+    cell_unit_bits: [u32; 128]
+    peers: [[u8; 20]; 128]
+    units: [[u8; 9]; 32]
+}
+
+@overflow(wrap)
+pub fn Tables.build() -> Tables {
+    let cell_row = [0u8; 128]
+    let cell_col = [0u8; 128]
+    let cell_box = [0u8; 128]
+    let cell_unit_bits = [0u32; 128]
+    let peers = [[0u8; 20]; 128]
+    let units = [[0u8; 9]; 32]
+
+    for i in 0u64..81u64 {
+        let r = i / 9u64
+        let c = i % 9u64
+        let bx = (r / 3u64) * 3u64 + (c / 3u64)
+        cell_row[i] = r.to_u8()
+        cell_col[i] = c.to_u8()
+        cell_box[i] = bx.to_u8()
+        cell_unit_bits[i] = (1u32 << r.to_u32()) | (1u32 << (9u64 + c).to_u32()) | (1u32 << (18u64 + bx).to_u32())
+
+        let p: u64 = 0u64
+        for cc in 0u64..9u64 {
+            if cc != c {
+                peers[i][p] = (r * 9u64 + cc).to_u8()
+                p = p + 1u64
+            }
+        }
+        for rr in 0u64..9u64 {
+            if rr != r {
+                peers[i][p] = (rr * 9u64 + c).to_u8()
+                p = p + 1u64
+            }
+        }
+        let br = (r / 3u64) * 3u64
+        let bc = (c / 3u64) * 3u64
+        for dr in 0u64..3u64 {
+            for dc in 0u64..3u64 {
+                let rr = br + dr
+                let cc = bc + dc
+                if rr != r && cc != c {
+                    peers[i][p] = (rr * 9u64 + cc).to_u8()
+                    p = p + 1u64
+                }
+            }
+        }
+    }
+
+    for r in 0u64..9u64 {
+        for c in 0u64..9u64 {
+            let idx = (r * 9u64 + c).to_u8()
+            units[r][c] = idx
+            units[9u64 + c][r] = idx
+        }
+    }
+    for bx in 0u64..9u64 {
+        let br = (bx / 3u64) * 3u64
+        let bc = (bx % 3u64) * 3u64
+        for bp in 0u64..9u64 {
+            units[18u64 + bx][bp] = ((br + bp / 3u64) * 9u64 + (bc + bp % 3u64)).to_u8()
+        }
+    }
+
+    Tables { cell_row, cell_col, cell_box, cell_unit_bits, peers, units }
+}
+
+pub struct Board {
+    cands: [u16; 128]
+    unit_placed: [u16; 32]
+    unsolved_lo: u64   // cells 0..63
+    unsolved_hi: u64   // cells 64..80 (bits 0..16)
+}
+
+@inline
+pub fn Board.blank() -> Board {
+    Board {
+        cands: [0x1ffu16; 128]
+        unit_placed: [0u16; 32]
+        unsolved_lo: 0xffffffffffffffffu64
+        unsolved_hi: 0x1ffffu64
+    }
+}
+
+@overflow(wrap)
+@inline
+fn mark_solved(mut b: Board, c: u64) {
+    if c < 64u64 {
+        b.unsolved_lo = b.unsolved_lo & (~(1u64 << c))
+    } else {
+        b.unsolved_hi = b.unsolved_hi & (~(1u64 << (c - 64u64)))
+    }
+}
+
+@overflow(wrap)
+fn propagate(
+    t: Tables,
+    mut b: Board,
+    mut q_cell: [u8; 128],
+    init_qt: u64,
+    init_dirty: u32,
+    use_hs: bool
+) -> bool {
+    let qh: u64 = 0u64
+    let qt = init_qt
+    let dirty = init_dirty
+
+    loop {
+        while qh < qt {
+            let c = q_cell[qh & 127u64].to_u64() & 127u64
+            qh = qh + 1u64
+
+            let dbit = b.cands[c]
+            let r = t.cell_row[c].to_u64() & 31u64
+            let col = (9u64 + t.cell_col[c].to_u64()) & 31u64
+            let bx = (18u64 + t.cell_box[c].to_u64()) & 31u64
+            if ((b.unit_placed[r] | b.unit_placed[col] | b.unit_placed[bx]) & dbit) != 0u16 {
+                return false
+            }
+
+            b.unit_placed[r] = b.unit_placed[r] | dbit
+            b.unit_placed[col] = b.unit_placed[col] | dbit
+            b.unit_placed[bx] = b.unit_placed[bx] | dbit
+            mark_solved(mut b, c)
+
+            let nbit = ~dbit
+            for k in 0u64..20u64 {
+                let p = t.peers[c][k].to_u64() & 127u64
+                let old = b.cands[p]
+                if (old & dbit) != 0u16 {
+                    let rem = old & nbit
+                    if rem == 0u16 { return false }
+                    b.cands[p] = rem
+                    dirty = dirty | t.cell_unit_bits[p]
+                    if (rem & (rem - 1u16)) == 0u16 {
+                        q_cell[qt & 127u64] = p.to_u8()
+                        qt = qt + 1u64
+                    }
+                }
+            }
+        }
+
+        if (b.unsolved_lo | b.unsolved_hi) == 0u64 || !use_hs || dirty == 0u32 { return true }
+
+        let dmask = dirty
+        dirty = 0u32
+        while dmask != 0u32 {
+            let u = dmask.trailing_zeros().to_u64() & 31u64
+            dmask = dmask & (dmask - 1u32)
+
+            let once: u16 = 0u16
+            let twice: u16 = 0u16
+            for k in 0u64..9u64 {
+                let m = b.cands[t.units[u][k].to_u64() & 127u64]
+                twice = twice | (once & m)
+                once = once | m
+            }
+            if once != 0x1ffu16 { return false }
+
+            let hs = once & (~twice) & (~b.unit_placed[u])
+            if hs != 0u16 {
+                for k in 0u64..9u64 {
+                    let idx = t.units[u][k].to_u64() & 127u64
+                    let hit = b.cands[idx] & hs
+                    if hit != 0u16 {
+                        if (hit & (hit - 1u16)) != 0u16 { return false }
+                        b.cands[idx] = hit
+                        q_cell[qt & 127u64] = idx.to_u8()
+                        qt = qt + 1u64
+                        hs = hs & (~hit)
+                        if hs == 0u16 { break }
+                    }
+                }
+                if hs != 0u16 { return false }
+                dirty = dirty | dmask
+                break
+            }
+        }
+        if qh == qt { return true }
+    }
+    true
+}
+
+@overflow(wrap)
+@inline
+fn assign_prop(t: Tables, mut b: Board, cell: u64, bit: u16, use_hs: bool) -> bool {
+    let cm = cell & 127u64
+    let old = b.cands[cm]
+    if (old & bit) == 0u16 { return false }
+    if old == bit { return true }
+    b.cands[cm] = bit
+    let q_cell = [0u8; 128]
+    q_cell[0u64] = cm.to_u8()
+    propagate(t, mut b, mut q_cell, 1u64, 0u32, use_hs)
+}
+
+@overflow(wrap)
+@inline
+fn forbid_and_prop(t: Tables, mut b: Board, cell: u64, forbid_bit: u16) -> bool {
+    let cm = cell & 127u64
+    let old = b.cands[cm]
+    if (old & forbid_bit) == 0u16 { return true }
+    let rem = old & (~forbid_bit)
+    if rem == 0u16 { return false }
+    b.cands[cm] = rem
+    let q_cell = [0u8; 128]
+    let qt: u64 = 0u64
+    if (rem & (rem - 1u16)) == 0u16 {
+        q_cell[0u64] = cm.to_u8()
+        qt = 1u64
+    }
+    propagate(t, mut b, mut q_cell, qt, t.cell_unit_bits[cm], true)
+}
+
+@overflow(wrap)
+fn apply_all_clues(t: Tables, mut b: Board, grid: [u8; 81], use_hs: bool) -> bool {
+    let q_cell = [0u8; 128]
+    let qt: u64 = 0u64
+    for i in 0u64..81u64 {
+        let v = grid[i]
+        if v != 0u8 {
+            let bit = 1u16 << (v.to_u16() - 1u16)
+            let old = b.cands[i]
+            if (old & bit) == 0u16 { return false }
+            if old != bit {
+                b.cands[i] = bit
+                q_cell[qt & 127u64] = i.to_u8()
+                qt = qt + 1u64
+            }
+        }
+    }
+    if qt == 0u64 { return true }
+    propagate(t, mut b, mut q_cell, qt, 0u32, use_hs)
+}
+
+@overflow(wrap)
+fn apply_subset_clues(t: Tables, mut b: Board, grid: [u8; 81], pos: [u8; 81], start: u64, end: u64, use_hs: bool) -> bool {
+    let q_cell = [0u8; 128]
+    let qt: u64 = 0u64
+    for k in start..end {
+        let i = pos[k].to_u64()
+        if i >= 81u64 { continue }
+        let v = grid[i]
+        if v != 0u8 {
+            let bit = 1u16 << (v.to_u16() - 1u16)
+            let old = b.cands[i]
+            if (old & bit) == 0u16 { return false }
+            if old != bit {
+                b.cands[i] = bit
+                q_cell[qt & 127u64] = i.to_u8()
+                qt = qt + 1u64
+            }
+        }
+    }
+    if qt == 0u64 { return true }
+    propagate(t, mut b, mut q_cell, qt, 0u32, use_hs)
+}
+
+// Fast MRV cell lookup: iterates ONLY set bits in unsolved_lo / unsolved_hi.
+@overflow(wrap)
+@inline
+fn pick_mrv_cell(b: Board) -> u64 {
+    let best: u64 = 81u64
+    let best_cnt: u16 = 10u16
+
+    let lo = b.unsolved_lo
+    while lo != 0u64 {
+        let i = lo.trailing_zeros() & 127u64
+        lo = lo & (lo - 1u64)
+        let cnt = b.cands[i].popcount()
+        if cnt < best_cnt {
+            best_cnt = cnt
+            best = i
+            if cnt == 2u16 { return best }
+        }
+    }
+
+    let hi = b.unsolved_hi
+    while hi != 0u64 {
+        let i = (64u64 + hi.trailing_zeros()) & 127u64
+        hi = hi & (hi - 1u64)
+        let cnt = b.cands[i].popcount()
+        if cnt < best_cnt {
+            best_cnt = cnt
+            best = i
+            if cnt == 2u16 { return best }
+        }
+    }
+    best
+}
+
+@overflow(wrap)
+fn count_solutions(t: Tables, b: Board, limit: u32) -> u32 {
+    if (b.unsolved_lo | b.unsolved_hi) == 0u64 { return 1u32 }
+
+    let best = pick_mrv_cell(b)
+    if best >= 81u64 { return 1u32 }
+
+    let m = b.cands[best & 127u64]
+    let total: u32 = 0u32
+    while m != 0u16 {
+        let bit = 1u16 << m.trailing_zeros()
+        m = m & (m - 1u16)
+        let next = b.clone()
+        if assign_prop(t, mut next, best, bit, true) {
+            total = total + count_solutions(t, next, limit - total)
+            if total >= limit { return total }
+        }
+    }
+    total
+}
+
+@overflow(wrap)
+pub fn bitmask_is_unique(t: Tables, puzzle: [u8; 81]) -> bool {
+    let b = Board.blank()
+    if !apply_all_clues(t, mut b, puzzle, true) { return false }
+    count_solutions(t, b, 2u32) == 1u32
+}
+
+@overflow(wrap)
+fn fill_board_rand(t: Tables, mut b: Board, mut rng: Rng) -> bool {
+    if (b.unsolved_lo | b.unsolved_hi) == 0u64 { return true }
+
+    let best = pick_mrv_cell(b)
+    if best >= 81u64 { return true }
+
+    let m = b.cands[best & 127u64]
+    let bits = [0u16; 16]
+    let n: u64 = 0u64
+    while m != 0u16 {
+        bits[n & 15u64] = 1u16 << m.trailing_zeros()
+        n = n + 1u64
+        m = m & (m - 1u16)
+    }
+    let k = n
+    while k > 1u64 {
+        k = k - 1u64
+        let j = rng.next_bound(k + 1u64)
+        let tmp = bits[k & 15u64]
+        bits[k & 15u64] = bits[j & 15u64]
+        bits[j & 15u64] = tmp
+    }
+    for i in 0u64..n {
+        let next = b.clone()
+        if assign_prop(t, mut next, best, bits[i & 15u64], false) && fill_board_rand(t, mut next, mut rng) {
+            b = move next
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+pub fn bitmask_generate_full(t: Tables, mut rng: Rng) -> [u8; 81] {
+    let seed = [0u8; 81]
+    let diag = [0u64, 4u64, 8u64]
+    for di in 0u64..3u64 {
+        let bx = diag[di]
+        let perm = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]
+        let k: u64 = 9u64
+        while k > 1u64 {
+            k = k - 1u64
+            let j = rng.next_bound(k + 1u64)
+            let tmp = perm[k]
+            perm[k] = perm[j]
+            perm[j] = tmp
+        }
+        let br = (bx / 3u64) * 3u64
+        let bc = (bx % 3u64) * 3u64
+        let idx: u64 = 0u64
+        for dr in 0u64..3u64 {
+            for dc in 0u64..3u64 {
+                seed[(br + dr) * 9u64 + (bc + dc)] = perm[idx]
+                idx = idx + 1u64
+            }
+        }
+    }
+    let bd = Board.blank()
+    let _ = apply_all_clues(t, mut bd, seed, false)
+    let _ = fill_board_rand(t, mut bd, mut rng)
+    let full = [0u8; 81]
+    for i in 0u64..81u64 {
+        full[i] = (bd.cands[i].trailing_zeros() + 1u16).to_u8()
+    }
+    full
+}
+
+@overflow(wrap)
+pub fn bitmask_create_minimal_puzzle(t: Tables, full: [u8; 81], mut rng: Rng) -> ([u8; 81], u64) {
+    let puzzle = full
+    let pos = [0u8; 81]
+    for i in 0u64..81u64 { pos[i] = i.to_u8() }
+    let k: u64 = 81u64
+    while k > 1u64 {
+        k = k - 1u64
+        let j = rng.next_bound(k + 1u64)
+        let tmp = pos[k]
+        pos[k] = pos[j]
+        pos[j] = tmp
+    }
+
+    // Exact batch-prefix binary search: skips ~48 redundant checks, identical greedy output
+    let lo: u64 = 0u64
+    let hi: u64 = 56u64
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        let b = Board.blank()
+        if apply_subset_clues(t, mut b, full, pos, mid, 81u64, true) && count_solutions(t, b, 2u32) == 1u32 {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+
+    let clues = 81u64 - lo
+    for i in 0u64..lo {
+        let c = pos[i].to_u64()
+        if c < 81u64 { puzzle[c] = 0u8 }
+    }
+
+    let kept_board = Board.blank()
+    let lo_cell = pos[lo].to_u64()
+    if lo_cell < 81u64 {
+        let _ = assign_prop(t, mut kept_board, lo_cell, 1u16 << (full[lo_cell].to_u16() - 1u16), true)
+    }
+
+    let idx = lo + 1u64
+    while idx < 81u64 {
+        let cell = pos[idx].to_u64()
+        if cell >= 81u64 {
+            idx = idx + 1u64
+            continue
+        }
+        let saved = puzzle[cell]
+        let orig_bit = 1u16 << (saved.to_u16() - 1u16)
+
+        let work = kept_board.clone()
+        if idx + 1u64 < 81u64 {
+            let _ = apply_subset_clues(t, mut work, puzzle, pos, idx + 1u64, 81u64, true)
+        }
+
+        if work.cands[cell] == orig_bit {
+            puzzle[cell] = 0u8
+            clues = clues - 1u64
+        } else {
+            let alt_found = forbid_and_prop(t, mut work, cell, orig_bit) && count_solutions(t, work, 1u32) >= 1u32
+            if alt_found {
+                let _ = assign_prop(t, mut kept_board, cell, orig_bit, true)
+            } else {
+                puzzle[cell] = 0u8
+                clues = clues - 1u64
+            }
+        }
+        idx = idx + 1u64
+    }
+    (puzzle, clues)
+}

@@ -1,0 +1,47 @@
+namespace sudoku
+
+@derive(Copy)
+pub struct Rng {
+    s0: u64
+    s1: u64
+    s2: u64
+    s3: u64
+}
+
+@overflow(wrap)
+fn splitmix64(mut x: u64) -> u64 {
+    x = x + 0x9e3779b97f4a7c15u64
+    let z = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+pub fn Rng.from_seed(seed: u64) -> Rng {
+    let x = seed
+    let s0 = splitmix64(mut x)
+    let s1 = splitmix64(mut x)
+    let s2 = splitmix64(mut x)
+    let s3 = splitmix64(mut x)
+    Rng { s0, s1, s2, s3 }
+}
+
+@overflow(wrap)
+@inline
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    let res = (r.s1 * 5u64).rotate_left(7u64) * 9u64
+    let t = r.s1 << 17u64
+    r.s2 = r.s2 ^ r.s0
+    r.s3 = r.s3 ^ r.s1
+    r.s1 = r.s1 ^ r.s2
+    r.s0 = r.s0 ^ r.s3
+    r.s2 = r.s2 ^ t
+    r.s3 = r.s3.rotate_left(45u64)
+    res
+}
+
+@overflow(wrap)
+@inline
+pub fn Rng.next_bound(mut r: Rng, n: u64) -> u64 {
+    let v = r.next_u64() & 0xffffffffu64
+    (v * n) >> 32u64
+}
