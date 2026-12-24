@@ -474,3 +474,68 @@ pub fn solve_human(t: Tables, puzzle: [u8; 81], capture_tech: u8) -> SolveReport
         final_grid: s.grid
     }
 }
+
+// State just before and after the first time a technique was used in a solve.
+pub struct Snapshot {
+    id: u8
+    grid: [u8; 81]
+    before: [u16; 128]
+    after: [u16; 128]
+}
+
+// Same walk as solve_human, but records the first use of every technique in one solve.
+@overflow(wrap)
+pub fn solve_recording(t: Tables, puzzle: [u8; 81], mut snaps: Vec<Snapshot>) -> SolveReport {
+    let s = SolverState.from_grid(t, puzzle)
+    let used_mask: u64 = 0u64
+    let max_tech: u8 = 0u8
+    let max_rank: u64 = 0u64
+    let counts = [0u16; 64]
+    let n_tech = num_techniques()
+    let ord = solve_order_table()
+
+    while s.unsolved > 0u8 && !s.contradiction {
+        let grid = s.grid
+        let before = s.cands
+        let used_id: u8 = 255u8
+        let used_rank: u64 = 0u64
+        if (s.singles_lo | s.singles_hi) != 0u64 {
+            let _ = step_naked_single(t, mut s)
+            used_id = 0u8
+        } else {
+            for oi in 1u64..n_tech {
+                let id = ord[oi & 63u64]
+                if run_technique(t, mut s, id) {
+                    used_id = id
+                    used_rank = oi
+                    break
+                }
+            }
+        }
+        if used_id == 255u8 { break }
+        if used_rank > max_rank {
+            max_rank = used_rank
+            max_tech = used_id
+        }
+        let k = used_id.to_u64() & 63u64
+        counts[k] = counts[k] + 1u16
+        if (used_mask & tech_bit(used_id)) == 0u64 {
+            used_mask = used_mask | tech_bit(used_id)
+            snaps.push(Snapshot { id: used_id, grid: grid, before: before, after: s.cands })
+        }
+    }
+
+    SolveReport {
+        solved: s.unsolved == 0u8 && !s.contradiction
+        contradiction: s.contradiction
+        unsolved_left: s.unsolved
+        used_mask
+        max_tech
+        counts
+        captured: false
+        snapshot_grid: [0u8; 81]
+        snapshot_cands: [0u16; 128]
+        snapshot_after_cands: [0u16; 128]
+        final_grid: s.grid
+    }
+}

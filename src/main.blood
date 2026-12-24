@@ -251,6 +251,7 @@ priv fn level_of_tech(max_tech: u8) -> str {
 priv fn format_position_json(
     id: u8,
     max_tech: u8,
+    lvl: str,
     puzzle: [u8; 81],
     pos: [u8; 81],
     sol: [u8; 81],
@@ -262,51 +263,46 @@ priv fn format_position_json(
     let s_str = format_grid_inline(sol)?
     let b_str = format_cands_json(before)?
     let a_str = format_cands_json(after)?
-    let lvl = level_of_tech(max_tech)
     let nm = tech_name(id)
     "{\"id\":${id},\"max_tech\":${max_tech},\"level\":\"${lvl}\",\"name\":\"${nm}\",\"puzzle\":\"${p_str}\",\"position\":\"${pos_str}\",\"solution\":\"${s_str}\",\"before\":${b_str},\"after\":${a_str}}\n"
 }
 
+// True if a recorded position still allows the real solution.
+@overflow(wrap)
+priv fn snapshot_ok(snap: Snapshot, sol: [u8; 81]) -> bool {
+    for i in 0u64..81u64 {
+        let d = sol[i]
+        if snap.grid[i] != 0u8 {
+            if snap.grid[i] != d { return false }
+        } else if snap.after[i] != 0u16 && (snap.after[i] & (1u16 << (d - 1u8).to_u16())) == 0u16 {
+            return false
+        }
+    }
+    true
+}
+
+// Saves a position for every technique each puzzle uses. Puzzles the solver can't
+// finish still count for techniques, but get the level "none".
 @overflow(wrap)
 priv fn stream_worker(seed: u64, count: u64) -> Vec<str> {
     let t = Tables.build()
     let rng = Rng.from_seed(seed)
-    let out = Vec.with_capacity<str>(count + count / 2u64)
-    let n_tech = num_techniques()
-
+    let out = Vec.with_capacity<str>(count * 8u64)
     let skipped: u64 = 0u64
 
     for _ in 0u64..count {
         let full = generate_full(t, mut rng)
         let (puz, _) = create_minimal_puzzle(t, full, mut rng)
-        let rep = solve_human(t, puz, 255u8)
-        if !rep.solved || rep.contradiction { continue }
-
-        // Capture exact pre/post snapshot for the hardest technique
-        let cap = solve_human(t, puz, rep.max_tech)
-        if cap.solved && cap.captured {
+        let snaps = Vec.with_capacity<Snapshot>(16u64)
+        let rep = solve_recording(t, puz, mut snaps)
+        if rep.contradiction { continue }
+        let lvl = if rep.solved { level_of_tech(rep.max_tech) } else { "none" }
+        for snap in snaps {
+            if !snapshot_ok(snap, full) { continue }
             try {
-                let line = format_position_json(rep.max_tech, rep.max_tech, puz, cap.snapshot_grid, cap.final_grid, cap.snapshot_cands, cap.snapshot_after_cands)?
+                let line = format_position_json(snap.id, rep.max_tech, lvl, puz, snap.grid, full, snap.before, snap.after)?
                 out.push(line)
             } catch { std.Malformed { .. } => { skipped = skipped + 1u64 } }
-        }
-
-        // Also capture up to 2 intermediate/hard techniques (ID >= 6) used along the way
-        let extras: u64 = 0u64
-        for tid in 6u64..n_tech {
-            if extras >= 2u64 { break }
-            let id = tid.to_u8()
-            if id == rep.max_tech { continue }
-            if (rep.used_mask & tech_bit(id)) != 0u64 {
-                let cap2 = solve_human(t, puz, id)
-                if cap2.solved && cap2.captured {
-                    try {
-                        let line2 = format_position_json(id, rep.max_tech, puz, cap2.snapshot_grid, cap2.final_grid, cap2.snapshot_cands, cap2.snapshot_after_cands)?
-                        out.push(line2)
-                        extras = extras + 1u64
-                    } catch { std.Malformed { .. } => { skipped = skipped + 1u64 } }
-                }
-            }
         }
     }
     let _ = skipped.black_box()
@@ -338,7 +334,7 @@ pub fn find_json(target_id: u8, max_tries: u64) needs { std.sys.Stdio } fails { 
         let (puz, _) = create_minimal_puzzle(t, full, mut rng)
         let rep = solve_human(t, puz, target_id)
         if rep.solved && !rep.contradiction && rep.captured {
-            let line = format_position_json(target_id, rep.max_tech, puz, rep.snapshot_grid, rep.final_grid, rep.snapshot_cands, rep.snapshot_after_cands)?
+            let line = format_position_json(target_id, rep.max_tech, level_of_tech(rep.max_tech), puz, rep.snapshot_grid, rep.final_grid, rep.snapshot_cands, rep.snapshot_after_cands)?
             std.sys.Stdio.write_out(line)?
             return
         }
@@ -358,7 +354,7 @@ pub fn daily_json(day: u64, want_level: str) needs { std.sys.Stdio } fails { std
         let lvl = level_of_tech(rep.max_tech)
         if lvl == want_level {
             let cap = solve_human(t, puz, rep.max_tech)
-            let line = format_position_json(rep.max_tech, rep.max_tech, puz, cap.snapshot_grid, cap.final_grid, cap.snapshot_cands, cap.snapshot_after_cands)?
+            let line = format_position_json(rep.max_tech, rep.max_tech, level_of_tech(rep.max_tech), puz, cap.snapshot_grid, cap.final_grid, cap.snapshot_cands, cap.snapshot_after_cands)?
             std.sys.Stdio.write_out(line)?
             return
         }
