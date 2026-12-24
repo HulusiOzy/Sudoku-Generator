@@ -490,17 +490,9 @@ fn step_aic_groups(t: Tables, mut s: SolverState) -> bool {
 
         for c in 0u64..81u64 {
             let cm = c & 127u64
-            if (s.cands[cm] & dbit) != 0u16 && n_nodes < 1024u64 {
-                let idx = n_nodes & 1023u64
+            if (s.cands[cm] & dbit) != 0u16 {
                 let clo = if c < 64u64 { 1u64 << c } else { 0u64 }
                 let chi = if c >= 64u64 { 1u64 << (c - 64u64) } else { 0u64 }
-                n_lo[idx] = clo
-                n_hi[idx] = chi
-                p_lo[idx] = t.peer_lo[cm]
-                p_hi[idx] = t.peer_hi[cm]
-                n_dig[idx] = d.to_u8()
-                n_cell[idx] = c.to_u8()
-                cand_node[(c * 9u64 + d) & 1023u64] = n_nodes.to_u16()
                 clo_d = clo_d | clo
                 chi_d = chi_d | chi
 
@@ -511,14 +503,25 @@ fn step_aic_groups(t: Tables, mut s: SolverState) -> bool {
                 u_lo_arr[uc] = u_lo_arr[uc] | clo; u_hi_arr[uc] = u_hi_arr[uc] | chi
                 u_lo_arr[ub] = u_lo_arr[ub] | clo; u_hi_arr[ub] = u_hi_arr[ub] | chi
 
-                let cr = u_cnt[ur].to_u64()
-                if cr < 32u64 { u_nodes[ur][cr & 31u64] = n_nodes.to_u16(); u_cnt[ur] = (cr + 1u64).to_u8() }
-                let cc = u_cnt[uc].to_u64()
-                if cc < 32u64 { u_nodes[uc][cc & 31u64] = n_nodes.to_u16(); u_cnt[uc] = (cc + 1u64).to_u8() }
-                let cb = u_cnt[ub].to_u64()
-                if cb < 32u64 { u_nodes[ub][cb & 31u64] = n_nodes.to_u16(); u_cnt[ub] = (cb + 1u64).to_u8() }
+                if n_nodes < 1024u64 {
+                    let idx = n_nodes & 1023u64
+                    n_lo[idx] = clo
+                    n_hi[idx] = chi
+                    p_lo[idx] = t.peer_lo[cm]
+                    p_hi[idx] = t.peer_hi[cm]
+                    n_dig[idx] = d.to_u8()
+                    n_cell[idx] = c.to_u8()
+                    cand_node[(c * 9u64 + d) & 1023u64] = n_nodes.to_u16()
 
-                n_nodes = n_nodes + 1u64
+                    let cr = u_cnt[ur].to_u64()
+                    if cr < 32u64 { u_nodes[ur][cr & 31u64] = n_nodes.to_u16(); u_cnt[ur] = (cr + 1u64).to_u8() }
+                    let cc = u_cnt[uc].to_u64()
+                    if cc < 32u64 { u_nodes[uc][cc & 31u64] = n_nodes.to_u16(); u_cnt[uc] = (cc + 1u64).to_u8() }
+                    let cb = u_cnt[ub].to_u64()
+                    if cb < 32u64 { u_nodes[ub][cb & 31u64] = n_nodes.to_u16(); u_cnt[ub] = (cb + 1u64).to_u8() }
+
+                    n_nodes = n_nodes + 1u64
+                }
             }
         }
         cand_lo[dm] = clo_d

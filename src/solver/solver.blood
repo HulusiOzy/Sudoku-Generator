@@ -490,6 +490,7 @@ pub fn solve_recording(t: Tables, puzzle: [u8; 81], mut snaps: Vec<Snapshot>) ->
     let used_mask: u64 = 0u64
     let max_tech: u8 = 0u8
     let max_rank: u64 = 0u64
+    let had_elim = false
     let counts = [0u16; 64]
     let n_tech = num_techniques()
     let ord = solve_order_table()
@@ -521,7 +522,14 @@ pub fn solve_recording(t: Tables, puzzle: [u8; 81], mut snaps: Vec<Snapshot>) ->
         counts[k] = counts[k] + 1u16
         if (used_mask & tech_bit(used_id)) == 0u64 {
             used_mask = used_mask | tech_bit(used_id)
-            snaps.push(Snapshot { id: used_id, grid: grid, before: before, after: s.cands })
+            // Only snapshot Naked/Hidden Singles when no prior non-placement elimination
+            // has narrowed candidates, so the visible grid alone justifies the single.
+            if used_id >= 2u8 || !had_elim {
+                snaps.push(Snapshot { id: used_id, grid: grid, before: before, after: s.cands })
+            }
+        }
+        if used_id >= 2u8 {
+            had_elim = true
         }
     }
 
