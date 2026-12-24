@@ -7,3 +7,7 @@ blood test
 blood build --opt 3 --lto thin -o sudoku
 ./sudoku
 ```
+
+# Credit
+
+All strategies and ideas taken from [Sudoku Wiki](https://www.sudokuwiki.org/).
