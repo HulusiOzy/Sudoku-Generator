@@ -15,3 +15,9 @@ blood build --opt 3 --lto thin -o sudoku
 # Credit
 
 All strategies and ideas taken from [Sudoku Wiki](https://www.sudokuwiki.org/).
+
+# License
+
+Copyright (C) 2026 Hulusi Erin Ozyahyalar
+
+Licensed under the GNU Affero General Public License, version 3. See [LICENSE](LICENSE).
