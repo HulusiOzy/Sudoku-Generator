@@ -243,8 +243,8 @@ priv fn format_cands_json(c: [u16; 128]) -> str fails { std.Malformed } {
 }
 
 priv fn level_of_tech(max_tech: u8) -> str {
-    if max_tech <= 1u8 { return "easy" }
-    if max_tech <= 9u8 { return "medium" }
+    if max_tech <= 9u8 { return "easy" }
+    if max_tech <= 17u8 { return "medium" }
     "hard"
 }
 
