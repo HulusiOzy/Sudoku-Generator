@@ -5,7 +5,7 @@ fn format_grid(g: [u8; 81]) -> str fails { std.Malformed } {
     for i in 0u64..81u64 {
         let v = g[i]
         if v == 0u8 {
-            b.push_byte(46u8) // '.'
+            b.push_byte(46u8)
         } else {
             b.push_byte(48u8 + v)
         }
@@ -22,133 +22,2247 @@ fn fmt_rate(count: u64, dt_ns: u64) -> str {
     "${count} in ${whole_ms}.${frac_ms} ms -> ${per_sec}/sec"
 }
 
-fn bench_worker_bitmask(seed: u64, count: u64) -> u64 {
+struct WorkerStats {
+    solved: u64
+    contradictions: u64
+    wrong: u64
+    tech_puzzles: [u64; 64]
+    max_tech_hist: [u64; 64]
+}
+
+@overflow(wrap)
+fn bench_pipeline_worker(seed: u64, count: u64) -> WorkerStats {
     let t = Tables.build()
     let rng = Rng.from_seed(seed)
-    let tc: u64 = 0u64
+    let solved: u64 = 0u64
+    let contradictions: u64 = 0u64
+    let wrong: u64 = 0u64
+    let tech_puzzles = [0u64; 64]
+    let max_tech_hist = [0u64; 64]
+    let n_tech = num_techniques()
+
     for _ in 0u64..count {
-        let full = bitmask_generate_full(t, mut rng)
-        let (_, clues) = bitmask_create_minimal_puzzle(t, full, mut rng)
-        tc = tc + clues
+        let full = generate_full(t, mut rng)
+        let (puz, _) = create_minimal_puzzle(t, full, mut rng)
+        let rep = solve_human(t, puz, 255u8)
+        if rep.contradiction {
+            contradictions = contradictions + 1u64
+        } else if rep.solved {
+            solved = solved + 1u64
+            let match_ok = for k in 0u64..81u64 {
+                if rep.final_grid[k] != full[k] { break false }
+            } else { true }
+            if !match_ok { wrong = wrong + 1u64 }
+            let mt = rep.max_tech.to_u64() & 63u64
+            max_tech_hist[mt] = max_tech_hist[mt] + 1u64
+        }
+        for tid in 0u64..n_tech {
+            if (rep.used_mask & tech_bit(tid.to_u8())) != 0u64 {
+                tech_puzzles[tid & 63u64] = tech_puzzles[tid & 63u64] + 1u64
+            }
+        }
     }
-    tc
+    WorkerStats { solved, contradictions, wrong, tech_puzzles, max_tech_hist }
 }
 
 pub fn run_bench() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let t = Tables.build()
-    let tpl = Dlx.new_template()
+    let rng = Rng.from_seed(42u64)
 
-    // 1. Single-threaded Blood DLX (flat arrays, zero unsafe)
-    let rng1 = Rng.from_seed(42u64)
-    let n_dlx_full: u64 = 10000u64
+    // 1. Pre-generate 10,000 minimal puzzles to benchmark pure human-solver speed alone
+    let n_puz: u64 = 10000u64
+    let puzzles = Vec.with_capacity<[u8; 81]>(n_puz)
     let t0 = std.perf.now_ns()
-    let sink: u64 = 0u64
-    for _ in 0u64..n_dlx_full {
-        let full = dlx_generate_full(tpl, mut rng1)
-        sink = sink + full[0u64].to_u64()
+    for _ in 0u64..n_puz {
+        let full = generate_full(t, mut rng)
+        let (puz, _) = create_minimal_puzzle(t, full, mut rng)
+        puzzles.push(puz)
     }
     let t1 = std.perf.now_ns()
-    let _ = sink.black_box()
-    std.sys.Stdio.write_out("[1T] Blood DLX Full grids:      ${fmt_rate(n_dlx_full, t1 - t0)}\n")?
+    std.sys.Stdio.write_out("[1T] Generator (minimal):   ${fmt_rate(n_puz, t1 - t0)}\n")?
 
-    let n_dlx_puz: u64 = 2000u64
-    let tc1: u64 = 0u64
+    // 2. Pure 1T human-solver benchmark across those 10,000 minimal puzzles
+    let solved_1t: u64 = 0u64
     let t2 = std.perf.now_ns()
-    for _ in 0u64..n_dlx_puz {
-        let full = dlx_generate_full(tpl, mut rng1)
-        let (_, clues) = dlx_create_puzzle(tpl, full, mut rng1)
-        tc1 = tc1 + clues
-    }
-    let t3 = std.perf.now_ns()
-    let avg1_x10 = (tc1 * 10u64) / n_dlx_puz
-    std.sys.Stdio.write_out("[1T] Blood DLX Minimal puzzles: ${fmt_rate(n_dlx_puz, t3 - t2)} | avg clues=${avg1_x10 / 10u64}.${avg1_x10 % 10u64}\n")?
-
-    // 2. Single-threaded Blood Bitmask + Propagation + Batch-Dig
-    let rng2 = Rng.from_seed(42u64)
-    let n_bm_full: u64 = 50000u64
-    let t4 = std.perf.now_ns()
-    let sink2: u64 = 0u64
-    for _ in 0u64..n_bm_full {
-        let full = bitmask_generate_full(t, mut rng2)
-        sink2 = sink2 + full[0u64].to_u64()
-    }
-    let t5 = std.perf.now_ns()
-    let _ = sink2.black_box()
-    std.sys.Stdio.write_out("[1T] Blood Bitmask Full grids:  ${fmt_rate(n_bm_full, t5 - t4)}\n")?
-
-    let n_bm_puz: u64 = 10000u64
-    let tc2: u64 = 0u64
-    let verified: u64 = 0u64
-    let t6 = std.perf.now_ns()
-    for i in 0u64..n_bm_puz {
-        let full = bitmask_generate_full(t, mut rng2)
-        let (puz, clues) = bitmask_create_minimal_puzzle(t, full, mut rng2)
-        tc2 = tc2 + clues
-        if i < 200u64 && bitmask_is_unique(t, puz) {
-            verified = verified + 1u64
+    for i in 0u64..n_puz {
+        let rep = solve_human(t, puzzles[i], 255u8)
+        if rep.solved { solved_1t = solved_1t + 1u64 }
+        if i < 50u64 && !is_unique(t, puzzles[i]) {
+            std.sys.Stdio.write_out("ERROR: non-unique puzzle generated!\n")?
         }
     }
-    let t7 = std.perf.now_ns()
-    let avg2_x10 = (tc2 * 10u64) / n_bm_puz
-    std.sys.Stdio.write_out("[1T] Blood Bitmask Puzzles:     ${fmt_rate(n_bm_puz, t7 - t6)} | avg clues=${avg2_x10 / 10u64}.${avg2_x10 % 10u64} | verified=${verified}/200\n")?
+    let t3 = std.perf.now_ns()
+    let _ = solved_1t.black_box()
+    std.sys.Stdio.write_out("[1T] Human Solver (0..48):  ${fmt_rate(n_puz, t3 - t2)} | solved=${solved_1t}/${n_puz}\n")?
 
-    // 3. Multi-threaded Blood Bitmask (PoolTasks across all hardware threads)
+    // 3. Full end-to-end 12T Generate + Human-Solve + Verify pipeline
     let width = std.tasks.Tasks.width()
-    let per_worker: u64 = 5000u64
+    let per_worker: u64 = 2000u64
     let seeds = Vec.with_capacity<u64>(width)
     for w in 0u64..width {
         seeds.push(1000u64 + w * 7919u64)
     }
-    let t8 = std.perf.now_ns()
-    let totals = std.tasks.par_map(seeds) { s => bench_worker_bitmask(s, per_worker) }
-    let t9 = std.perf.now_ns()
-    let mt_tc: u64 = 0u64
-    for v in totals { mt_tc = mt_tc + v }
-    let mt_total = width * per_worker
-    let mt_avg_x10 = (mt_tc * 10u64) / mt_total
-    std.sys.Stdio.write_out("[${width}T] Blood Bitmask Puzzles:    ${fmt_rate(mt_total, t9 - t8)} | avg clues=${mt_avg_x10 / 10u64}.${mt_avg_x10 % 10u64}\n")?
+    let t4 = std.perf.now_ns()
+    let results = std.tasks.par_map(seeds) { s => bench_pipeline_worker(s, per_worker) }
+    let t5 = std.perf.now_ns()
+
+    let total = width * per_worker
+    let tot_solved: u64 = 0u64
+    let tot_contra: u64 = 0u64
+    let tot_wrong: u64 = 0u64
+    let tech_puzzles = [0u64; 64]
+    let max_hist = [0u64; 64]
+    let n_tech = num_techniques()
+    for r in results {
+        tot_solved = tot_solved + r.solved
+        tot_contra = tot_contra + r.contradictions
+        tot_wrong = tot_wrong + r.wrong
+        for tid in 0u64..n_tech {
+            let tm = tid & 63u64
+            tech_puzzles[tm] = tech_puzzles[tm] + r.tech_puzzles[tm]
+            max_hist[tm] = max_hist[tm] + r.max_tech_hist[tm]
+        }
+    }
+    std.sys.Stdio.write_out("[${width}T] Gen + Human Solve:     ${fmt_rate(total, t5 - t4)} | solved=${tot_solved}/${total} contra=${tot_contra} wrong=${tot_wrong}\n")?
+    std.sys.Stdio.write_out("\nTechnique occurrence across ${total} minimal puzzles (used_in | hardest_in_solved):\n")?
+    for tid in 0u64..n_tech {
+        let tm = tid & 63u64
+        let name = tech_name(tid.to_u8())
+        std.sys.Stdio.write_out("  [${tid}] ${name}: used=${tech_puzzles[tm]} | hardest=${max_hist[tm]}\n")?
+    }
+}
+
+pub fn find_for_technique(target_id: u8) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let t = Tables.build()
+    let rng = Rng.from_seed(std.perf.now_ns())
+    let t0 = std.perf.now_ns()
+    let tried: u64 = 0u64
+    loop {
+        tried = tried + 1u64
+        let full = generate_full(t, mut rng)
+        let (puz, _) = create_minimal_puzzle(t, full, mut rng)
+        let rep = solve_human(t, puz, target_id)
+        if rep.solved && rep.captured {
+            let dt_ms = (std.perf.now_ns() - t0) / 1000000u64
+            std.sys.Stdio.write_out("Found [${target_id}] ${tech_name(target_id)} after ${tried} puzzles (${dt_ms} ms)\n")?
+            std.sys.Stdio.write_out("Puzzle:   ${format_grid(puz)?}")?
+            std.sys.Stdio.write_out("Position: ${format_grid(rep.snapshot_grid)?}")?
+            return
+        }
+        if tried >= 200000u64 {
+            std.sys.Stdio.write_out("No puzzle requiring [${target_id}] ${tech_name(target_id)} found in ${tried} tries.\n")?
+            return
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn parse_grid(s: str) -> (bool, [u8; 81]) {
+    let g = [0u8; 81]
+    let bytes = std.bytes.of_str(s)
+    let n: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b >= 49u8 && b <= 57u8 {
+            if n < 81u64 { g[n] = b - 48u8 }
+            n = n + 1u64
+        } else if b == 46u8 || b == 48u8 {
+            if n < 81u64 { g[n] = 0u8 }
+            n = n + 1u64
+        }
+    }
+    (n == 81u64, g)
+}
+
+pub fn solve_cli(grid_str: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let (ok, puz) = parse_grid(grid_str)
+    if !ok {
+        std.sys.Stdio.write_out("Invalid grid: expected 81 digits (1-9 or ./0 for blanks)\n")?
+        return
+    }
+    let t = Tables.build()
+    let rep = solve_human(t, puz, 255u8)
+    let status = if rep.contradiction { "contradiction" } else if rep.solved { "solved" } else { "unsolved" }
+    std.sys.Stdio.write_out("Status:   ${status} (unsolved=${rep.unsolved_left})\n")?
+    std.sys.Stdio.write_out("Hardest:  [${rep.max_tech}] ${tech_name(rep.max_tech)}\n")?
+    std.sys.Stdio.write_out("Grid:     ${format_grid(rep.final_grid)?}")?
+    std.sys.Stdio.write_out("Used:\n")?
+    let n_tech = num_techniques()
+    for tid in 0u64..n_tech {
+        let tm = tid & 63u64
+        let cnt = rep.counts[tm]
+        if cnt > 0u16 {
+            std.sys.Stdio.write_out("  [${tid}] ${tech_name(tid.to_u8())}: ${cnt}\n")?
+        }
+    }
+}
+
+pub fn list_techniques() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n_tech = num_techniques()
+    for tid in 0u64..n_tech {
+        std.sys.Stdio.write_out("  [${tid}] ${tech_name(tid.to_u8())}\n")?
+    }
+}
+
+priv fn format_grid_inline(g: [u8; 81]) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity(81u64)
+    for i in 0u64..81u64 {
+        let v = g[i]
+        if v == 0u8 {
+            b.push_byte(46u8)
+        } else {
+            b.push_byte(48u8 + v)
+        }
+    }
+    b.to_str()?
+}
+
+@overflow(wrap)
+priv fn push_u16_dec(mut b: std.bytes.Bytes, v: u16) {
+    if v >= 100u16 {
+        b.push_byte((48u16 + v / 100u16).to_u8())
+        b.push_byte((48u16 + (v / 10u16) % 10u16).to_u8())
+        b.push_byte((48u16 + v % 10u16).to_u8())
+    } else if v >= 10u16 {
+        b.push_byte((48u16 + v / 10u16).to_u8())
+        b.push_byte((48u16 + v % 10u16).to_u8())
+    } else {
+        b.push_byte((48u16 + v).to_u8())
+    }
+}
+
+priv fn format_cands_json(c: [u16; 128]) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity(340u64)
+    b.push_byte(91u8) // '['
+    for i in 0u64..81u64 {
+        if i > 0u64 { b.push_byte(44u8) } // ','
+        push_u16_dec(mut b, c[i])
+    }
+    b.push_byte(93u8) // ']'
+    b.to_str()?
+}
+
+priv fn level_of_tech(max_tech: u8) -> str {
+    if max_tech <= 1u8 { return "easy" }
+    if max_tech <= 9u8 { return "medium" }
+    "hard"
+}
+
+priv fn format_position_json(
+    id: u8,
+    max_tech: u8,
+    puzzle: [u8; 81],
+    pos: [u8; 81],
+    sol: [u8; 81],
+    before: [u16; 128],
+    after: [u16; 128]
+) -> str fails { std.Malformed } {
+    let p_str = format_grid_inline(puzzle)?
+    let pos_str = format_grid_inline(pos)?
+    let s_str = format_grid_inline(sol)?
+    let b_str = format_cands_json(before)?
+    let a_str = format_cands_json(after)?
+    let lvl = level_of_tech(max_tech)
+    let nm = tech_name(id)
+    "{\"id\":${id},\"max_tech\":${max_tech},\"level\":\"${lvl}\",\"name\":\"${nm}\",\"puzzle\":\"${p_str}\",\"position\":\"${pos_str}\",\"solution\":\"${s_str}\",\"before\":${b_str},\"after\":${a_str}}\n"
+}
+
+@overflow(wrap)
+priv fn stream_worker(seed: u64, count: u64) -> Vec<str> {
+    let t = Tables.build()
+    let rng = Rng.from_seed(seed)
+    let out = Vec.with_capacity<str>(count + count / 2u64)
+    let n_tech = num_techniques()
+
+    let skipped: u64 = 0u64
+
+    for _ in 0u64..count {
+        let full = generate_full(t, mut rng)
+        let (puz, _) = create_minimal_puzzle(t, full, mut rng)
+        let rep = solve_human(t, puz, 255u8)
+        if !rep.solved || rep.contradiction { continue }
+
+        // Capture exact pre/post snapshot for the hardest technique
+        let cap = solve_human(t, puz, rep.max_tech)
+        if cap.solved && cap.captured {
+            try {
+                let line = format_position_json(rep.max_tech, rep.max_tech, puz, cap.snapshot_grid, cap.final_grid, cap.snapshot_cands, cap.snapshot_after_cands)?
+                out.push(line)
+            } catch { std.Malformed { .. } => { skipped = skipped + 1u64 } }
+        }
+
+        // Also capture up to 2 intermediate/hard techniques (ID >= 6) used along the way
+        let extras: u64 = 0u64
+        for tid in 6u64..n_tech {
+            if extras >= 2u64 { break }
+            let id = tid.to_u8()
+            if id == rep.max_tech { continue }
+            if (rep.used_mask & tech_bit(id)) != 0u64 {
+                let cap2 = solve_human(t, puz, id)
+                if cap2.solved && cap2.captured {
+                    try {
+                        let line2 = format_position_json(id, rep.max_tech, puz, cap2.snapshot_grid, cap2.final_grid, cap2.snapshot_cands, cap2.snapshot_after_cands)?
+                        out.push(line2)
+                        extras = extras + 1u64
+                    } catch { std.Malformed { .. } => { skipped = skipped + 1u64 } }
+                }
+            }
+        }
+    }
+    let _ = skipped.black_box()
+    out
+}
+
+@overflow(wrap)
+pub fn run_stream(total: u64, seed_base: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let width = std.tasks.Tasks.width()
+    let per = (total + width - 1u64) / width
+    let seeds = Vec.with_capacity<u64>(width)
+    for w in 0u64..width {
+        seeds.push(seed_base ^ ((w + 1u64) * 0x9e3779b97f4a7c15u64))
+    }
+    let chunks = std.tasks.par_map(seeds) { sd => stream_worker(sd, per) }
+    for chunk in chunks {
+        for line in chunk {
+            std.sys.Stdio.write_out(line)?
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn find_json(target_id: u8, max_tries: u64) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let t = Tables.build()
+    let rng = Rng.from_seed(std.perf.now_ns())
+    for _ in 0u64..max_tries {
+        let full = generate_full(t, mut rng)
+        let (puz, _) = create_minimal_puzzle(t, full, mut rng)
+        let rep = solve_human(t, puz, target_id)
+        if rep.solved && !rep.contradiction && rep.captured {
+            let line = format_position_json(target_id, rep.max_tech, puz, rep.snapshot_grid, rep.final_grid, rep.snapshot_cands, rep.snapshot_after_cands)?
+            std.sys.Stdio.write_out(line)?
+            return
+        }
+    }
+    std.sys.Stdio.write_out("{}\n")?
+}
+
+@overflow(wrap)
+pub fn daily_json(day: u64, want_level: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let t = Tables.build()
+    let rng = Rng.from_seed(day * 0x9e3779b97f4a7c15u64 ^ 0x243f6a8885a308d3u64)
+    for _ in 0u64..50000u64 {
+        let full = generate_full(t, mut rng)
+        let (puz, _) = create_minimal_puzzle(t, full, mut rng)
+        let rep = solve_human(t, puz, 255u8)
+        if !rep.solved || rep.contradiction { continue }
+        let lvl = level_of_tech(rep.max_tech)
+        if lvl == want_level {
+            let cap = solve_human(t, puz, rep.max_tech)
+            let line = format_position_json(rep.max_tech, rep.max_tech, puz, cap.snapshot_grid, cap.final_grid, cap.snapshot_cands, cap.snapshot_after_cands)?
+            std.sys.Stdio.write_out(line)?
+            return
+        }
+    }
+    std.sys.Stdio.write_out("{}\n")?
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
-    if args.len() > 0u64 && args[0u64] == "--bench" {
-        provide { std.tasks.PoolTasks } {
-            run_bench()?
+    if args.len() > 0u64 {
+        let cmd = args[0u64]
+        if cmd == "--help" || cmd == "-h" {
+            std.sys.Stdio.write_out("Usage:\n  sudoku                           Generate 1 unique minimal 9x9 puzzle\n  sudoku --bench                   Run 1T/12T generator + 49-strategy solver benchmark\n  sudoku --find <id>               Find a minimal puzzle requiring technique <id>\n  sudoku --find-json <id> [tries]  Find technique <id> and output JSON Position\n  sudoku --stream <n> [seed]       Stream <n> solved puzzles + positions as NDJSON\n  sudoku --daily <day> <level>     Deterministic daily puzzle JSON for YYYYMMDD + level\n  sudoku --solve <grid>            Solve an 81-char grid and report strategies used\n  sudoku --list                    List all 49 supported technique IDs\n")?
+            return
         }
-        return
+        if cmd == "--list" {
+            list_techniques()?
+            return
+        }
+        if cmd == "--bench" {
+            provide { std.tasks.PoolTasks } {
+                run_bench()?
+            }
+            return
+        }
+        if cmd == "--stream" && args.len() > 1u64 {
+            let n = try { std.num.parse_u64(args[1u64])? } catch { std.Malformed { .. } => 1000u64, std.Overflow { .. } => 1000u64 }
+            let seed = if args.len() > 2u64 {
+                try { std.num.parse_u64(args[2u64])? } catch { std.Malformed { .. } => std.perf.now_ns(), std.Overflow { .. } => std.perf.now_ns() }
+            } else {
+                std.perf.now_ns()
+            }
+            provide { std.tasks.PoolTasks } {
+                run_stream(n, seed)?
+            }
+            return
+        }
+        if cmd == "--find" && args.len() > 1u64 {
+            let tid = try { std.num.parse_u64(args[1u64])? } catch { std.Malformed { .. } => 4u64, std.Overflow { .. } => 4u64 }
+            find_for_technique(tid.to_u8())?
+            return
+        }
+        if cmd == "--find-json" && args.len() > 1u64 {
+            let tid = try { std.num.parse_u64(args[1u64])? } catch { std.Malformed { .. } => 4u64, std.Overflow { .. } => 4u64 }
+            let tries = if args.len() > 2u64 {
+                try { std.num.parse_u64(args[2u64])? } catch { std.Malformed { .. } => 50000u64, std.Overflow { .. } => 50000u64 }
+            } else {
+                50000u64
+            }
+            find_json(tid.to_u8(), tries)?
+            return
+        }
+        if cmd == "--daily" && args.len() > 2u64 {
+            let day = try { std.num.parse_u64(args[1u64])? } catch { std.Malformed { .. } => 20260101u64, std.Overflow { .. } => 20260101u64 }
+            daily_json(day, args[2u64])?
+            return
+        }
+        if cmd == "--solve" && args.len() > 1u64 {
+            solve_cli(args[1u64])?
+            return
+        }
     }
     let t = Tables.build()
     let rng = Rng.from_seed(std.perf.now_ns())
-    let full = bitmask_generate_full(t, mut rng)
-    let (puzzle, _) = bitmask_create_minimal_puzzle(t, full, mut rng)
+    let full = generate_full(t, mut rng)
+    let (puzzle, _) = create_minimal_puzzle(t, full, mut rng)
     std.sys.Stdio.write_out(format_grid(puzzle)?)?
 }
 
-test "bitmask generates valid unique minimal puzzle" {
+// ==================== Unit Tests ====================
+
+// Helper: construct a synthetic SolverState with explicit cell candidate masks (0 = already placed)
+@overflow(wrap)
+priv fn make_state_from_cands(t: Tables, cands_in: [u16; 81]) -> SolverState {
+    let s = SolverState {
+        grid: [0u8; 81]
+        cands: [0u16; 128]
+        unit_dig: [0u16; 256]
+        singles_lo: 0u64
+        singles_hi: 0u64
+        unsolved: 0u8
+        contradiction: false
+    }
+    for i in 0u64..81u64 {
+        let m = cands_in[i]
+        s.cands[i] = m
+        if m != 0u16 {
+            s.unsolved = s.unsolved + 1u8
+            if (m & (m - 1u16)) == 0u16 {
+                set_single_bit(mut s, i)
+            }
+            let r = t.cell_row[i].to_u64()
+            let c = t.cell_col[i].to_u64()
+            let bx = t.cell_box[i].to_u64()
+            let bp = t.cell_boxpos[i].to_u64()
+            let mm = m
+            while mm != 0u16 {
+                let d = mm.trailing_zeros().to_u64()
+                mm = mm & (mm - 1u16)
+                let ri = (r * 9u64 + d) & 255u64
+                let ci = ((9u64 + c) * 9u64 + d) & 255u64
+                let bi = ((18u64 + bx) * 9u64 + d) & 255u64
+                s.unit_dig[ri] = s.unit_dig[ri] | (1u16 << c.to_u16())
+                s.unit_dig[ci] = s.unit_dig[ci] | (1u16 << r.to_u16())
+                s.unit_dig[bi] = s.unit_dig[bi] | (1u16 << bp.to_u16())
+            }
+        }
+    }
+    s
+}
+
+test "generator produces valid unique minimal puzzle" {
     let t = Tables.build()
     let rng = Rng.from_seed(67890u64)
-    let full = bitmask_generate_full(t, mut rng)
-    assert bitmask_is_unique(t, full)
-    let (puz, clues) = bitmask_create_minimal_puzzle(t, full, mut rng)
+    let full = generate_full(t, mut rng)
+    assert is_unique(t, full)
+    let (puz, clues) = create_minimal_puzzle(t, full, mut rng)
     assert clues >= 17u64 && clues <= 35u64
-    assert bitmask_is_unique(t, puz)
-    // Verify minimality: removing any surviving clue breaks uniqueness
+    assert is_unique(t, puz)
     for i in 0u64..81u64 {
         if puz[i] != 0u8 {
             let test_puz = puz
             test_puz[i] = 0u8
-            assert !bitmask_is_unique(t, test_puz)
+            assert !is_unique(t, test_puz)
         }
     }
 }
 
-test "dlx generates valid unique minimal puzzle" {
+test "pointing pair eliminates outside box in row" {
     let t = Tables.build()
-    let tpl = Dlx.new_template()
-    let rng = Rng.from_seed(12345u64)
-    let full = dlx_generate_full(tpl, mut rng)
-    assert bitmask_is_unique(t, full)
-    let (puz, clues) = dlx_create_puzzle(tpl, full, mut rng)
-    assert clues >= 17u64 && clues <= 35u64
-    assert bitmask_is_unique(t, puz)
+    let cs = [0u16; 81]
+    // Digit 0 (1) in box 0 only in row 0 (cells 0, 1); also present in cell 4 (row 0 outside box 0)
+    cs[0u64] = 0x003u16 // {1,2}
+    cs[1u64] = 0x005u16 // {1,3}
+    cs[4u64] = 0x007u16 // {1,2,3}
+    let s = make_state_from_cands(t, cs)
+    assert step_pointing(t, mut s)
+    assert s.cands[4u64] == 0x006u16 // digit 1 removed!
+    assert s.cands[0u64] == 0x003u16 // untouched
+    assert !s.contradiction
+}
+
+test "box line reduction eliminates rest of box" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Digit 0 (1) in row 0 only in box 0 (cells 0, 2); also present in cell 10 (row 1, col 1 = box 0)
+    cs[0u64] = 0x003u16
+    cs[2u64] = 0x005u16
+    cs[10u64] = 0x007u16
+    let s = make_state_from_cands(t, cs)
+    assert step_box_line(t, mut s)
+    assert s.cands[10u64] == 0x006u16 // digit 1 removed from box 0 outside row 0!
+    assert !s.contradiction
+}
+
+test "naked pair eliminates from all other cells in unit" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[0u64] = 0x003u16 // {1,2}
+    cs[1u64] = 0x003u16 // {1,2}
+    cs[2u64] = 0x007u16 // {1,2,3}
+    cs[5u64] = 0x00bu16 // {1,2,4}
+    let s = make_state_from_cands(t, cs)
+    assert step_naked_pair(t, mut s)
+    assert s.cands[2u64] == 0x004u16 // {3}
+    assert s.cands[5u64] == 0x008u16 // {4} — cleaned BOTH cells in one step!
+    assert !s.contradiction
+}
+
+test "hidden pair strips other candidates from both cells" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Digits 7,8 (bits 6,7 -> 0x0c0) only appear in cells 0 and 1 of row 0
+    cs[0u64] = 0x0c3u16 // {1,2,7,8}
+    cs[1u64] = 0x0c5u16 // {1,3,7,8}
+    cs[2u64] = 0x007u16 // {1,2,3}
+    let s = make_state_from_cands(t, cs)
+    assert step_hidden_pair(t, mut s)
+    assert s.cands[0u64] == 0x0c0u16
+    assert s.cands[1u64] == 0x0c0u16
+    assert !s.contradiction
+}
+
+test "naked triple eliminates from unit" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[0u64] = 0x003u16 // {1,2}
+    cs[1u64] = 0x006u16 // {2,3}
+    cs[2u64] = 0x005u16 // {1,3}
+    cs[3u64] = 0x00fu16 // {1,2,3,4}
+    cs[4u64] = 0x013u16 // {1,2,5}
+    let s = make_state_from_cands(t, cs)
+    assert step_naked_triple(t, mut s)
+    assert s.cands[3u64] == 0x008u16 // {4}
+    assert s.cands[4u64] == 0x010u16 // {5}
+    assert !s.contradiction
+}
+
+test "hidden triple strips all 3 cells in one pass" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Digits 7,8,9 (bits 6,7,8 -> 0x1c0) ONLY appear in cells 0,1,2 of row 0;
+    // Digits 1,2,3,4 appear in 5+ cells so {7,8,9} is the unique hidden triple.
+    cs[0u64] = 0x0c3u16 // {1,2,7,8}
+    cs[1u64] = 0x185u16 // {1,3,8,9}
+    cs[2u64] = 0x149u16 // {1,4,7,9}
+    cs[3u64] = 0x00fu16 // {1,2,3,4}
+    cs[4u64] = 0x00fu16 // {1,2,3,4}
+    cs[5u64] = 0x00fu16 // {1,2,3,4}
+    cs[6u64] = 0x00fu16 // {1,2,3,4}
+    let s = make_state_from_cands(t, cs)
+    assert step_hidden_triple(t, mut s)
+    assert s.cands[0u64] == 0x0c0u16
+    assert s.cands[1u64] == 0x180u16
+    assert s.cands[2u64] == 0x140u16
+    assert !s.contradiction
+}
+
+test "naked quad eliminates from unit" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[0u64] = 0x003u16 // {1,2}
+    cs[1u64] = 0x006u16 // {2,3}
+    cs[2u64] = 0x00cu16 // {3,4}
+    cs[3u64] = 0x009u16 // {1,4}
+    cs[4u64] = 0x01fu16 // {1,2,3,4,5}
+    let s = make_state_from_cands(t, cs)
+    assert step_naked_quad(t, mut s)
+    assert s.cands[4u64] == 0x010u16 // {5}
+    assert !s.contradiction
+}
+
+test "hidden quad strips all 4 cells in one pass" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Digits 6,7,8,9 (bits 5,6,7,8 -> 0x1e0) ONLY appear in cells 0,1,2,3 of row 0;
+    // Digits 1..5 appear in 6+ cells so {6,7,8,9} is the unique hidden quad.
+    cs[0u64] = 0x063u16 // {1,2,6,7}
+    cs[1u64] = 0x0c5u16 // {1,3,7,8}
+    cs[2u64] = 0x189u16 // {1,4,8,9}
+    cs[3u64] = 0x131u16 // {1,5,6,9}
+    cs[4u64] = 0x01fu16 // {1,2,3,4,5}
+    cs[5u64] = 0x01fu16 // {1,2,3,4,5}
+    cs[6u64] = 0x01fu16 // {1,2,3,4,5}
+    cs[7u64] = 0x01fu16 // {1,2,3,4,5}
+    cs[8u64] = 0x01fu16 // {1,2,3,4,5}
+    let s = make_state_from_cands(t, cs)
+    assert step_hidden_quad(t, mut s)
+    assert s.cands[0u64] == 0x060u16
+    assert s.cands[1u64] == 0x0c0u16
+    assert s.cands[2u64] == 0x180u16
+    assert s.cands[3u64] == 0x120u16
+    assert !s.contradiction
+}
+
+test "human solver solves generated puzzles accurately with zero contradictions" {
+    let t = Tables.build()
+    let rng = Rng.from_seed(99999u64)
+    let solved_cnt: u64 = 0u64
+    for _ in 0u64..100u64 {
+        let full = generate_full(t, mut rng)
+        let (puz, _) = create_minimal_puzzle(t, full, mut rng)
+        let rep = solve_human(t, puz, 255u8)
+        assert !rep.contradiction
+        if rep.solved {
+            solved_cnt = solved_cnt + 1u64
+            for i in 0u64..81u64 {
+                assert rep.final_grid[i] == full[i]
+            }
+        }
+    }
+    assert solved_cnt > 50u64
+}
+
+test "chute remote pairs band eliminates Y and respects placed X in S3" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Band 0: A=(0,0)=0 and B=(1,4)=13 hold {1,2}
+    cs[0u64] = 0x003u16
+    cs[13u64] = 0x003u16
+    // Common peers: (0,4)=4 and (1,0)=9
+    cs[4u64] = 0x007u16  // {1,2,3} -> loses 2 -> {1,3}
+    cs[9u64] = 0x00bu16  // {1,2,4} -> loses 2 -> {1,4}
+    cs[18u64] = 0x013u16 // (2,0) sees A only -> untouched
+    // S3 = row 2, cols 6..8 (24,25,26): digit 1 absent, digit 2 present
+    cs[24u64] = 0x00eu16
+    cs[25u64] = 0x01cu16
+    cs[26u64] = 0x01au16
+
+    let s = make_state_from_cands(t, cs)
+    assert step_chute_remote_pairs(t, mut s)
+    assert s.cands[4u64] == 0x005u16
+    assert s.cands[9u64] == 0x009u16
+    assert s.cands[18u64] == 0x013u16
+    assert !s.contradiction
+
+    // Negative check: digit 1 already placed in S3 (cell 25) -> no false elimination
+    let cs2 = cs
+    cs2[25u64] = 0u16
+    let s2 = make_state_from_cands(t, cs2)
+    s2.grid[25u64] = 1u8
+    assert !step_chute_remote_pairs(t, mut s2)
+    assert s2.cands[4u64] == 0x007u16
+    assert s2.cands[9u64] == 0x00bu16
+}
+
+test "chute remote pairs stack eliminates Y and respects placed X in S3" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Stack 1: A=(1,3)=12 and B=(5,4)=49 hold {3,7}
+    cs[12u64] = 0x044u16
+    cs[49u64] = 0x044u16
+    // Common peers: (0,4)=4 and (5,3)=48
+    cs[4u64] = 0x045u16  // {1,3,7} -> loses 7 -> {1,3}
+    cs[48u64] = 0x046u16 // {2,3,7} -> loses 7 -> {2,3}
+    cs[66u64] = 0x045u16 // (7,3) sees A only -> untouched
+    // S3 = col 5, rows 6..8 (59,68,77): digit 3 absent, digit 7 present
+    cs[59u64] = 0x043u16
+    cs[68u64] = 0x049u16
+    cs[77u64] = 0x04au16
+
+    let s = make_state_from_cands(t, cs)
+    assert step_chute_remote_pairs(t, mut s)
+    assert s.cands[4u64] == 0x005u16
+    assert s.cands[48u64] == 0x006u16
+    assert s.cands[66u64] == 0x045u16
+    assert !s.contradiction
+
+    let cs2 = cs
+    cs2[68u64] = 0u16
+    let s2 = make_state_from_cands(t, cs2)
+    s2.grid[68u64] = 3u8
+    assert !step_chute_remote_pairs(t, mut s2)
+    assert s2.cands[4u64] == 0x045u16
+    assert s2.cands[48u64] == 0x046u16
+}
+
+test "y-wing eliminates common candidate from peers of both pincers" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Pivot P=(0,0): {1,2}; Pincers P1=(0,4): {1,3}, P2=(1,0): {2,3}
+    cs[0u64] = 0x003u16
+    cs[4u64] = 0x005u16
+    cs[9u64] = 0x006u16
+    cs[13u64] = 0x00fu16 // (1,4) sees P1 & P2 -> loses 3
+    cs[1u64] = 0x014u16  // (0,1) sees P1 & P2 -> loses 3
+    cs[5u64] = 0x024u16  // sees P1 only -> untouched
+    cs[18u64] = 0x044u16 // sees P2 only -> untouched
+    let s = make_state_from_cands(t, cs)
+    assert step_y_wing(t, mut s)
+    assert s.cands[13u64] == 0x00bu16
+    assert s.cands[1u64] == 0x010u16
+    assert s.cands[5u64] == 0x024u16
+    assert s.cands[18u64] == 0x044u16
+    assert !s.contradiction
+    assert !step_y_wing(t, mut s)
+}
+
+test "w-wing eliminates Y via strong link on X without eliminating X" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[0u64] = 0x003u16  // r0c0 {1,2}
+    cs[40u64] = 0x003u16 // r4c4 {1,2}
+    cs[72u64] = 0x00du16 // r8c0 {1,3,4} (conjugate pair on 1 in row 8)
+    cs[76u64] = 0x031u16 // r8c4 {1,5,6}
+    cs[4u64] = 0x007u16  // r0c4 {1,2,3} -> loses 2, keeps 1
+    cs[36u64] = 0x00bu16 // r4c0 {1,2,4} -> loses 2, keeps 1
+    cs[8u64] = 0x043u16  // r0c8 sees only r0c0 -> untouched
+    let s = make_state_from_cands(t, cs)
+    assert step_w_wing(t, mut s)
+    assert s.cands[4u64] == 0x005u16
+    assert s.cands[36u64] == 0x009u16
+    assert s.cands[8u64] == 0x043u16
+    assert !step_w_wing(t, mut s)
+    assert !s.contradiction
+}
+
+test "xyz-wing eliminates z only from cells seeing pivot and both pincers" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[0u64] = 0x007u16  // P=(0,0) {1,2,3}
+    cs[10u64] = 0x005u16 // P1=(1,1) {1,3}
+    cs[4u64] = 0x006u16  // P2=(0,4) {2,3}
+    cs[1u64] = 0x044u16  // r0c1 sees all 3 -> loses 3
+    cs[2u64] = 0x085u16  // r0c2 sees all 3 -> loses 3
+    cs[13u64] = 0x00cu16 // r1c4 sees P1,P2 only -> untouched
+    cs[5u64] = 0x014u16  // r0c5 sees P,P2 only -> untouched
+    cs[9u64] = 0x024u16  // r1c0 sees P,P1 only -> untouched
+    let s = make_state_from_cands(t, cs)
+    assert step_xyz_wing(t, mut s)
+    assert s.cands[1u64] == 0x040u16
+    assert s.cands[2u64] == 0x081u16
+    assert s.cands[13u64] == 0x00cu16
+    assert s.cands[5u64] == 0x014u16
+    assert s.cands[9u64] == 0x024u16
+    assert !s.contradiction
+    assert !step_xyz_wing(t, mut s)
+}
+
+test "wxyz-wing handles both narrow pivot and box-line bent quads" {
+    let t = Tables.build()
+    // Case 1: Narrow pivot r0c0={1,2,3,4} + pincers {1,4}, {2,4}, {3,4}
+    let cs1 = [0u16; 81]
+    cs1[0u64] = 0x00fu16
+    cs1[1u64] = 0x009u16
+    cs1[3u64] = 0x00au16
+    cs1[9u64] = 0x00cu16
+    cs1[2u64] = 0x018u16  // sees all 4 -> loses 4
+    cs1[4u64] = 0x028u16  // misses 9 -> untouched
+    cs1[10u64] = 0x048u16 // misses 3 -> untouched
+    let s1 = make_state_from_cands(t, cs1)
+    assert step_wxyz_wing(t, mut s1)
+    assert s1.cands[2u64] == 0x010u16
+    assert s1.cands[4u64] == 0x028u16
+    assert s1.cands[10u64] == 0x048u16
+    assert !s1.contradiction
+
+    // Case 2: Box-line 3+1 bent quad (no 4-cand cell)
+    let cs2 = [0u16; 81]
+    cs2[0u64] = 0x003u16  // {1,2}
+    cs2[1u64] = 0x005u16  // {1,3}
+    cs2[11u64] = 0x00eu16 // {2,3,4}
+    cs2[3u64] = 0x009u16  // {1,4}
+    cs2[2u64] = 0x018u16  // sees 11 and 3 -> loses 4
+    cs2[12u64] = 0x028u16 // sees 11 and 3 -> loses 4
+    cs2[4u64] = 0x048u16  // misses 11 -> untouched
+    let s2 = make_state_from_cands(t, cs2)
+    assert step_wxyz_wing(t, mut s2)
+    assert s2.cands[2u64] == 0x010u16
+    assert s2.cands[12u64] == 0x020u16
+    assert s2.cands[4u64] == 0x048u16
+    assert !s2.contradiction
+}
+
+test "als-xz singly-linked eliminates Z from shared external peers" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // ALS A (row 0): r0c0={1,3}, r0c4={1,2} -> {1,2,3}
+    cs[0u64] = 0x005u16
+    cs[4u64] = 0x003u16
+    // ALS B (col 4): r2c4={2,3,4}, r5c4={2,4,5}, r8c4={4,5} -> {2,3,4,5}
+    cs[22u64] = 0x00eu16
+    cs[49u64] = 0x01au16
+    cs[76u64] = 0x018u16
+    // RCC=2, Z=3 -> r2c0 (18) sees both Z-cells -> loses 3
+    cs[18u64] = 0x064u16 // {3,6,7}
+    cs[24u64] = 0x184u16 // r2c6 control -> untouched
+    cs[6u64] = 0x184u16  // r0c6 control -> untouched
+    let s = make_state_from_cands(t, cs)
+    assert step_als_xz(t, mut s)
+    assert s.cands[18u64] == 0x060u16
+    assert s.cands[24u64] == 0x184u16
+    assert s.cands[6u64] == 0x184u16
+    assert !s.contradiction
+}
+
+test "als-xz doubly-linked eliminates both non-RCCs and RCCs" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // ALS A (row 0): r0c0={1,3}, r0c3={2,3} -> {1,2,3}
+    cs[0u64] = 0x005u16
+    cs[3u64] = 0x006u16
+    // ALS B (row 4): r4c0={1,4,5}, r4c3={2,4}, r4c4={4,5} -> {1,2,4,5}
+    cs[36u64] = 0x019u16
+    cs[39u64] = 0x00au16
+    cs[40u64] = 0x018u16
+    // RCCs = 1 and 2
+    cs[6u64] = 0x0e4u16  // r0c6 loses 3
+    cs[43u64] = 0x0f8u16 // r4c7 loses 4,5
+    cs[63u64] = 0x0e1u16 // r7c0 loses 1
+    cs[66u64] = 0x0e2u16 // r7c3 loses 2
+    cs[70u64] = 0x01fu16 // control -> untouched
+    let s = make_state_from_cands(t, cs)
+    assert step_als_xz(t, mut s)
+    assert s.cands[6u64] == 0x0e0u16
+    assert s.cands[43u64] == 0x0e0u16
+    assert s.cands[63u64] == 0x0e0u16
+    assert s.cands[66u64] == 0x0e0u16
+    assert s.cands[70u64] == 0x01fu16
+    assert !s.contradiction
+}
+
+test "firework triple and quad strip non-firework digits from pivot and wings" {
+    let t = Tables.build()
+    // Firework Triple: P=(0,0), R1=(0,4), C1=(4,0), T={1,2,3}
+    let cs = [0u16; 81]
+    cs[0u64] = 0x01fu16
+    cs[1u64] = 0x023u16
+    cs[2u64] = 0x024u16
+    cs[4u64] = 0x00fu16
+    cs[7u64] = 0x028u16
+    cs[8u64] = 0x030u16
+    cs[9u64] = 0x025u16
+    cs[18u64] = 0x022u16
+    cs[36u64] = 0x017u16
+    cs[63u64] = 0x028u16
+    cs[72u64] = 0x030u16
+    let s = make_state_from_cands(t, cs)
+    assert step_fireworks(t, mut s)
+    assert s.cands[0u64] == 0x007u16
+    assert s.cands[4u64] == 0x007u16
+    assert s.cands[36u64] == 0x007u16
+    assert !s.contradiction
+    assert !step_fireworks(t, mut s)
+
+    // Firework Quad (Row-pair): P=(0,0), R1=(0,4), R2=(0,7), C1=(4,0), Q={1,2,3,4}
+    let cs_r = [0u16; 81]
+    cs_r[0u64] = 0x01fu16
+    cs_r[1u64] = 0x023u16
+    cs_r[2u64] = 0x02cu16
+    cs_r[4u64] = 0x01fu16
+    cs_r[7u64] = 0x01fu16
+    cs_r[8u64] = 0x030u16
+    cs_r[9u64] = 0x025u16
+    cs_r[18u64] = 0x02au16
+    cs_r[36u64] = 0x01fu16
+    cs_r[72u64] = 0x030u16
+    let sr = make_state_from_cands(t, cs_r)
+    assert step_fireworks(t, mut sr)
+    assert sr.cands[0u64] == 0x00fu16
+    assert sr.cands[4u64] == 0x00fu16
+    assert sr.cands[7u64] == 0x00fu16
+    assert sr.cands[36u64] == 0x00fu16
+    assert !sr.contradiction
+    assert !step_fireworks(t, mut sr)
+
+    // Firework Quad (Col-pair): P=(0,0), R1=(0,4), C1=(4,0), C2=(7,0), Q={1,2,3,4}
+    let cs_c = [0u16; 81]
+    cs_c[0u64] = 0x01fu16
+    cs_c[1u64] = 0x023u16
+    cs_c[2u64] = 0x02cu16
+    cs_c[4u64] = 0x01fu16
+    cs_c[8u64] = 0x030u16
+    cs_c[9u64] = 0x025u16
+    cs_c[18u64] = 0x02au16
+    cs_c[36u64] = 0x01fu16
+    cs_c[63u64] = 0x01fu16
+    cs_c[72u64] = 0x030u16
+    let sc = make_state_from_cands(t, cs_c)
+    assert step_fireworks(t, mut sc)
+    assert sc.cands[0u64] == 0x00fu16
+    assert sc.cands[4u64] == 0x00fu16
+    assert sc.cands[36u64] == 0x00fu16
+    assert sc.cands[63u64] == 0x00fu16
+    assert !sc.contradiction
+    assert !step_fireworks(t, mut sc)
+}
+
+test "twinned xy-chains eliminates external peers of restricted digits" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Classic 2x3 Nils Leder pattern in rows 0,3 x cols 0,3,6 over {1..6}
+    cs[0u64] = 0x003u16  // {1,2}
+    cs[27u64] = 0x005u16 // {1,3}
+    cs[3u64] = 0x01au16  // {2,4,5}
+    cs[30u64] = 0x00cu16 // {3,4}
+    cs[6u64] = 0x030u16  // {5,6}
+    cs[33u64] = 0x024u16 // {3,6}
+    // External targets + guard digits
+    cs[1u64] = 0x1d3u16  // (r0,c1) loses 2,5 -> 0x1c1
+    cs[31u64] = 0x1ccu16 // (r3,c4) loses 3   -> 0x1c8
+    cs[54u64] = 0x1c3u16 // (r6,c0) loses 1   -> 0x1c2
+    cs[66u64] = 0x1ccu16 // (r7,c3) loses 4   -> 0x1c4
+    cs[78u64] = 0x1f0u16 // (r8,c6) loses 6   -> 0x1d0
+    let s = make_state_from_cands(t, cs)
+    assert step_twinned_xy_chains(t, mut s)
+    assert s.cands[1u64] == 0x1c1u16
+    assert s.cands[31u64] == 0x1c8u16
+    assert s.cands[54u64] == 0x1c2u16
+    assert s.cands[66u64] == 0x1c4u16
+    assert s.cands[78u64] == 0x1d0u16
+    assert !s.contradiction
+    assert !step_twinned_xy_chains(t, mut s)
+}
+
+test "x-wing family classic, finned/sashimi, skyscraper, and 2-string kite" {
+    let t = Tables.build()
+    // 1. Classic X-Wing (row-based on digit 1: rows 1,7 x cols 2,6)
+    let cs1 = [0u16; 81]
+    cs1[11u64] = 0x003u16
+    cs1[15u64] = 0x005u16
+    cs1[65u64] = 0x005u16
+    cs1[69u64] = 0x003u16
+    cs1[2u64] = 0x00bu16
+    cs1[42u64] = 0x00du16
+    cs1[40u64] = 0x00fu16
+    let s1 = make_state_from_cands(t, cs1)
+    assert step_x_wing_family(t, mut s1)
+    assert s1.cands[2u64] == 0x00au16
+    assert s1.cands[42u64] == 0x00cu16
+    assert s1.cands[40u64] == 0x00fu16
+    assert !step_x_wing_family(t, mut s1)
+
+    // 2. Finned X-Wing (Strategy 39 — row-based on digit 1: r1={0,4}, r6={0,2,4})
+    let cs2 = [0u16; 81]
+    cs2[9u64] = 0x003u16
+    cs2[13u64] = 0x005u16
+    cs2[54u64] = 0x009u16
+    cs2[58u64] = 0x011u16
+    cs2[56u64] = 0x021u16
+    cs2[63u64] = 0x041u16
+    cs2[36u64] = 0x081u16
+    cs2[64u64] = 0x101u16
+    cs2[67u64] = 0x0c1u16
+    cs2[70u64] = 0x181u16
+    let s2 = make_state_from_cands(t, cs2)
+    assert !step_x_wing_family(t, mut s2)
+    assert step_finned_x_wing(t, mut s2)
+    assert s2.cands[63u64] == 0x040u16
+    assert s2.cands[36u64] == 0x081u16
+    assert !step_finned_x_wing(t, mut s2)
+
+    // 3. Skyscraper (row-based on digit 4: r0={0,5}, r3={0,4})
+    let cs3 = [0u16; 81]
+    cs3[0u64] = 0x009u16
+    cs3[5u64] = 0x00au16
+    cs3[27u64] = 0x00cu16
+    cs3[31u64] = 0x018u16
+    cs3[13u64] = 0x028u16
+    cs3[50u64] = 0x048u16
+    cs3[23u64] = 0x088u16
+    let s3 = make_state_from_cands(t, cs3)
+    assert step_x_wing_family(t, mut s3)
+    assert s3.cands[13u64] == 0x020u16
+    assert s3.cands[50u64] == 0x040u16
+    assert s3.cands[23u64] == 0x088u16
+
+    // 4. 2-String Kite (digit 5: r1={(1,2),(1,7)}, c0={(2,0),(7,0)})
+    let cs4 = [0u16; 81]
+    cs4[11u64] = 0x011u16
+    cs4[16u64] = 0x012u16
+    cs4[18u64] = 0x014u16
+    cs4[63u64] = 0x018u16
+    cs4[70u64] = 0x050u16
+    cs4[43u64] = 0x090u16
+    cs4[67u64] = 0x110u16 // (7,4) breaks row-7 Skyscraper so 2-String Kite fires
+    let s4 = make_state_from_cands(t, cs4)
+    assert step_x_wing_family(t, mut s4)
+    assert s4.cands[70u64] == 0x040u16
+    assert s4.cands[43u64] == 0x090u16
+    assert s4.cands[67u64] == 0x110u16
+    assert !s4.contradiction
+}
+
+test "rectangle elimination row and col links with negative box-intersection checks" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[2u64] = 0x003u16
+    cs[9u64] = 0x005u16
+    cs[10u64] = 0x009u16
+    cs[20u64] = 0x011u16
+    cs[47u64] = 0x021u16
+    cs[52u64] = 0x041u16
+    cs[79u64] = 0x041u16
+    cs[16u64] = 0x081u16
+    cs[17u64] = 0x101u16
+    let s = make_state_from_cands(t, cs)
+    assert step_rectangle_elimination(t, mut s)
+    assert s.cands[16u64] == 0x080u16
+    assert s.cands[17u64] == 0x101u16
+    assert !step_rectangle_elimination(t, mut s)
+
+    // Negative check: conjugate pair inside ER's band must NOT eliminate
+    let cs_neg = [0u16; 81]
+    cs_neg[2u64] = 0x003u16
+    cs_neg[9u64] = 0x005u16
+    cs_neg[10u64] = 0x009u16
+    cs_neg[20u64] = 0x011u16
+    cs_neg[25u64] = 0x041u16
+    cs_neg[79u64] = 0x041u16
+    cs_neg[16u64] = 0x081u16
+    let s_neg = make_state_from_cands(t, cs_neg)
+    assert !step_rectangle_elimination(t, mut s_neg)
+    assert s_neg.cands[16u64] == 0x081u16
+
+    // Col-link ER in box 4
+    let csc = [0u16; 81]
+    csc[30u64] = 0x005u16
+    csc[32u64] = 0x006u16
+    csc[40u64] = 0x00cu16
+    csc[49u64] = 0x014u16
+    csc[35u64] = 0x024u16
+    csc[71u64] = 0x044u16
+    csc[63u64] = 0x00cu16
+    csc[67u64] = 0x084u16
+    csc[76u64] = 0x104u16
+    let sc = make_state_from_cands(t, csc)
+    assert step_rectangle_elimination(t, mut sc)
+    assert sc.cands[67u64] == 0x080u16
+    assert sc.cands[76u64] == 0x104u16
+    assert !sc.contradiction
+}
+
+test "swordfish classic and finned/sashimi eliminate cleanly" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[0u64] = 0x003u16
+    cs[3u64] = 0x005u16
+    cs[30u64] = 0x009u16
+    cs[33u64] = 0x011u16
+    cs[54u64] = 0x021u16
+    cs[57u64] = 0x041u16
+    cs[60u64] = 0x081u16
+    cs[9u64] = 0x101u16
+    cs[39u64] = 0x005u16
+    cs[78u64] = 0x009u16
+    cs[10u64] = 0x003u16 // r1c1 control outside cover cols
+    let s = make_state_from_cands(t, cs)
+    assert step_swordfish(t, mut s)
+    assert s.cands[9u64] == 0x100u16
+    assert s.cands[39u64] == 0x004u16
+    assert s.cands[78u64] == 0x008u16
+    assert s.cands[10u64] == 0x003u16
+    assert !step_swordfish(t, mut s)
+
+    // Finned Swordfish (row-based)
+    let csf = [0u16; 81]
+    csf[1u64] = 0x003u16
+    csf[4u64] = 0x005u16
+    csf[10u64] = 0x009u16
+    csf[31u64] = 0x011u16
+    csf[34u64] = 0x021u16
+    csf[47u64] = 0x041u16
+    csf[55u64] = 0x081u16
+    csf[56u64] = 0x101u16
+    csf[61u64] = 0x003u16
+    csf[64u64] = 0x005u16
+    csf[65u64] = 0x009u16
+    csf[68u64] = 0x011u16
+    csf[73u64] = 0x021u16
+    let sf = make_state_from_cands(t, csf)
+    assert !step_swordfish(t, mut sf)
+    assert step_finned_swordfish(t, mut sf)
+    assert sf.cands[64u64] == 0x004u16
+    assert sf.cands[73u64] == 0x020u16
+    assert sf.cands[10u64] == 0x009u16
+    assert sf.cands[65u64] == 0x009u16
+    assert !sf.contradiction
+}
+
+test "jellyfish classic and finned eliminate cleanly" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[1u64] = 0x003u16
+    cs[4u64] = 0x005u16
+    cs[22u64] = 0x009u16
+    cs[24u64] = 0x011u16
+    cs[51u64] = 0x021u16
+    cs[53u64] = 0x041u16
+    cs[64u64] = 0x081u16
+    cs[71u64] = 0x101u16
+    cs[10u64] = 0x003u16
+    cs[31u64] = 0x005u16
+    cs[42u64] = 0x009u16
+    cs[80u64] = 0x011u16
+    cs[36u64] = 0x021u16
+    let s = make_state_from_cands(t, cs)
+    assert step_jellyfish(t, mut s)
+    assert s.cands[10u64] == 0x002u16
+    assert s.cands[31u64] == 0x004u16
+    assert s.cands[42u64] == 0x008u16
+    assert s.cands[80u64] == 0x010u16
+    assert s.cands[36u64] == 0x021u16
+    assert !step_jellyfish(t, mut s)
+
+    let csf = [0u16; 81]
+    csf[0u64] = 0x003u16
+    csf[1u64] = 0x005u16
+    csf[2u64] = 0x009u16
+    csf[4u64] = 0x011u16
+    csf[22u64] = 0x021u16
+    csf[24u64] = 0x041u16
+    csf[51u64] = 0x081u16
+    csf[53u64] = 0x101u16
+    csf[64u64] = 0x003u16
+    csf[71u64] = 0x005u16
+    csf[10u64] = 0x009u16
+    csf[31u64] = 0x011u16
+    let sf = make_state_from_cands(t, csf)
+    assert step_jellyfish(t, mut sf)
+    assert sf.cands[10u64] == 0x008u16
+    assert sf.cands[31u64] == 0x011u16
+    assert !sf.contradiction
+}
+
+test "simple colouring rule 2 and rule 4 eliminate cleanly" {
+    let t = Tables.build()
+    // Rule 2: Twice in a unit
+    let cs2 = [0u16; 81]
+    cs2[1u64] = 0x003u16
+    cs2[11u64] = 0x005u16
+    cs2[18u64] = 0x009u16
+    cs2[21u64] = 0x011u16
+    cs2[65u64] = 0x021u16
+    cs2[66u64] = 0x041u16
+    let s2 = make_state_from_cands(t, cs2)
+    assert step_simple_colouring(t, mut s2)
+    assert s2.cands[11u64] == 0x004u16
+    assert s2.cands[18u64] == 0x008u16
+    assert s2.cands[66u64] == 0x040u16
+    assert s2.cands[1u64] == 0x003u16
+    assert !step_simple_colouring(t, mut s2)
+
+    // Rule 4: Two colours elsewhere
+    let cs4 = [0u16; 81]
+    cs4[0u64] = 0x003u16
+    cs4[4u64] = 0x005u16
+    cs4[12u64] = 0x009u16
+    cs4[39u64] = 0x011u16
+    cs4[36u64] = 0x021u16
+    cs4[72u64] = 0x041u16
+    cs4[43u64] = 0x081u16
+    let s4 = make_state_from_cands(t, cs4)
+    assert step_simple_colouring(t, mut s4)
+    assert s4.cands[36u64] == 0x020u16
+    assert s4.cands[72u64] == 0x041u16
+    assert s4.cands[43u64] == 0x081u16
+    assert !s4.contradiction
+}
+
+test "xy-chains 4-cell and 5-cell chains eliminate target from common peers" {
+    let t = Tables.build()
+    // 4-cell XY-Chain for X=1
+    let cs = [0u16; 81]
+    cs[0u64] = 0x003u16
+    cs[4u64] = 0x006u16
+    cs[40u64] = 0x00cu16
+    cs[44u64] = 0x009u16
+    cs[8u64] = 0x031u16
+    cs[36u64] = 0x031u16
+    cs[1u64] = 0x031u16
+    cs[53u64] = 0x031u16
+    let s = make_state_from_cands(t, cs)
+    assert step_xy_chains(t, mut s)
+    assert s.cands[8u64] == 0x030u16
+    assert s.cands[36u64] == 0x030u16
+    assert s.cands[1u64] == 0x031u16
+    assert s.cands[53u64] == 0x031u16
+    assert !step_xy_chains(t, mut s)
+
+    // 5-cell XY-Chain for X=1
+    let cs5 = [0u16; 81]
+    cs5[0u64] = 0x003u16
+    cs5[3u64] = 0x006u16
+    cs5[30u64] = 0x00cu16
+    cs5[33u64] = 0x018u16
+    cs5[69u64] = 0x011u16
+    cs5[6u64] = 0x0c1u16
+    cs5[63u64] = 0x0c1u16
+    cs5[7u64] = 0x0c1u16
+    let s5 = make_state_from_cands(t, cs5)
+    assert step_xy_chains(t, mut s5)
+    assert s5.cands[6u64] == 0x0c0u16
+    assert s5.cands[63u64] == 0x0c0u16
+    assert s5.cands[7u64] == 0x0c1u16
+    assert !s5.contradiction
+}
+
+test "3d medusa rules 1, 2, 3, 5, and 6 eliminate accurately" {
+    let t = Tables.build()
+    // Rule 2: Twice in a unit
+    let cs_r2 = [0u16; 81]
+    cs_r2[0u64] = 0x003u16
+    cs_r2[3u64] = 0x006u16
+    cs_r2[30u64] = 0x005u16
+    cs_r2[27u64] = 0x009u16
+    cs_r2[54u64] = 0x031u16
+    let s2 = make_state_from_cands(t, cs_r2)
+    assert step_3d_medusa(t, mut s2)
+    assert s2.cands[0u64] == 0x002u16
+    assert s2.cands[3u64] == 0x004u16
+    assert s2.cands[30u64] == 0x001u16
+    assert s2.cands[27u64] == 0x008u16
+    assert s2.cands[54u64] == 0x031u16
+
+    // Rule 1: Twice in a cell
+    let cs_r1 = [0u16; 81]
+    cs_r1[0u64] = 0x013u16
+    cs_r1[3u64] = 0x005u16
+    cs_r1[30u64] = 0x006u16
+    cs_r1[27u64] = 0x00au16
+    let s1 = make_state_from_cands(t, cs_r1)
+    assert step_3d_medusa(t, mut s1)
+    assert s1.cands[0u64] == 0x010u16
+    assert s1.cands[3u64] == 0x001u16
+    assert s1.cands[30u64] == 0x004u16
+
+    // Rules 3 & 5
+    let cs35 = [0u16; 81]
+    cs35[0u64] = 0x103u16
+    cs35[3u64] = 0x005u16
+    cs35[30u64] = 0x00cu16
+    cs35[27u64] = 0x00au16
+    cs35[36u64] = 0x018u16
+    cs35[40u64] = 0x030u16
+    cs35[13u64] = 0x061u16
+    cs35[14u64] = 0x181u16
+    cs35[15u64] = 0x007u16
+    let s35 = make_state_from_cands(t, cs35)
+    assert step_3d_medusa(t, mut s35)
+    assert s35.cands[0u64] == 0x003u16
+    assert s35.cands[13u64] == 0x060u16
+    assert s35.cands[14u64] == 0x181u16
+    assert !step_3d_medusa(t, mut s35)
+
+    // Rule 6: Empties an unsolved cell
+    let cs6 = [0u16; 81]
+    cs6[0u64] = 0x007u16
+    cs6[3u64] = 0x009u16
+    cs6[30u64] = 0x00au16
+    cs6[27u64] = 0x042u16
+    cs6[28u64] = 0x044u16
+    cs6[10u64] = 0x104u16
+    cs6[6u64] = 0x031u16
+    cs6[54u64] = 0x032u16
+    cs6[20u64] = 0x034u16
+    let s6 = make_state_from_cands(t, cs6)
+    assert step_3d_medusa(t, mut s6)
+    assert s6.cands[3u64] == 0x008u16
+    assert s6.cands[30u64] == 0x002u16
+    assert s6.cands[27u64] == 0x040u16
+    assert s6.cands[28u64] == 0x004u16
+    assert s6.cands[10u64] == 0x100u16
+    assert !s6.contradiction
+}
+
+test "x-cycles part 1 continuous nice loop eliminates off-chain weak-link peers" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[0u64] = 0x003u16
+    cs[4u64] = 0x005u16
+    cs[14u64] = 0x009u16
+    cs[11u64] = 0x011u16
+    cs[19u64] = 0x061u16
+    cs[21u64] = 0x181u16
+    cs[25u64] = 0x0a1u16
+    cs[36u64] = 0x121u16
+    cs[63u64] = 0x141u16
+    let s = make_state_from_cands(t, cs)
+    assert step_x_cycles_p1(t, mut s)
+    assert s.cands[19u64] == 0x060u16
+    assert step_x_cycles_p1(t, mut s)
+    assert s.cands[21u64] == 0x180u16
+    assert s.cands[25u64] == 0x0a1u16
+    assert !s.contradiction
+    assert !step_x_cycles_p1(t, mut s)
+}
+
+test "x-cycles part 2 discontinuous nice loops rules 2 and 3" {
+    let t = Tables.build()
+    // Rule 2: Strong + Strong at u=0
+    let cs2 = [0u16; 81]
+    cs2[0u64] = 0x007u16
+    cs2[4u64] = 0x009u16
+    cs2[28u64] = 0x011u16
+    cs2[31u64] = 0x021u16
+    cs2[36u64] = 0x041u16
+    cs2[10u64] = 0x009u16
+    cs2[11u64] = 0x021u16
+    cs2[14u64] = 0x081u16
+    cs2[17u64] = 0x011u16
+    cs2[19u64] = 0x101u16
+    cs2[20u64] = 0x011u16
+    cs2[21u64] = 0x101u16
+    cs2[25u64] = 0x021u16
+    cs2[26u64] = 0x101u16
+    cs2[40u64] = 0x081u16
+    cs2[43u64] = 0x009u16
+    cs2[44u64] = 0x101u16
+    cs2[46u64] = 0x081u16
+    cs2[47u64] = 0x003u16
+    cs2[50u64] = 0x005u16
+    cs2[52u64] = 0x041u16
+    cs2[66u64] = 0x101u16
+    cs2[68u64] = 0x101u16
+    cs2[71u64] = 0x101u16
+    cs2[75u64] = 0x101u16
+    cs2[79u64] = 0x101u16
+    cs2[80u64] = 0x101u16
+    let s2 = make_state_from_cands(t, cs2)
+    assert step_x_cycles_p2(t, mut s2)
+    assert s2.cands[0u64] == 0x001u16
+    assert !s2.contradiction
+
+    // Rule 3: Weak + Weak at e=45
+    let cs3 = [0u16; 81]
+    cs3[0u64] = 0x005u16
+    cs3[5u64] = 0x006u16
+    cs3[32u64] = 0x024u16
+    cs3[49u64] = 0x044u16
+    cs3[45u64] = 0x00cu16
+    cs3[47u64] = 0x014u16
+    cs3[10u64] = 0x00cu16
+    cs3[13u64] = 0x084u16
+    cs3[16u64] = 0x014u16
+    cs3[20u64] = 0x084u16
+    cs3[21u64] = 0x005u16
+    cs3[25u64] = 0x006u16
+    cs3[26u64] = 0x104u16
+    cs3[28u64] = 0x084u16
+    cs3[34u64] = 0x044u16
+    cs3[37u64] = 0x006u16
+    cs3[42u64] = 0x014u16
+    cs3[44u64] = 0x104u16
+    cs3[57u64] = 0x044u16
+    cs3[60u64] = 0x024u16
+    cs3[62u64] = 0x104u16
+    cs3[63u64] = 0x104u16
+    cs3[64u64] = 0x024u16
+    cs3[65u64] = 0x005u16
+    cs3[68u64] = 0x104u16
+    cs3[75u64] = 0x104u16
+    cs3[76u64] = 0x104u16
+    cs3[78u64] = 0x104u16
+    cs3[80u64] = 0x104u16
+    let s3 = make_state_from_cands(t, cs3)
+    assert step_x_cycles_p2(t, mut s3)
+    assert s3.cands[45u64] == 0x008u16
+    assert s3.cands[47u64] == 0x014u16
+    assert !step_x_cycles_p2(t, mut s3)
+}
+
+test "sk loops classic 16-cell 8-double-link eliminates external targets" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[1u64] = 0x101u16
+    cs[19u64] = 0x022u16
+    cs[9u64] = 0x005u16
+    cs[11u64] = 0x00au16
+    cs[15u64] = 0x014u16
+    cs[17u64] = 0x028u16
+    cs[7u64] = 0x050u16
+    cs[25u64] = 0x0a0u16
+    cs[61u64] = 0x041u16
+    cs[79u64] = 0x180u16
+    cs[69u64] = 0x003u16
+    cs[71u64] = 0x104u16
+    cs[63u64] = 0x00au16
+    cs[65u64] = 0x014u16
+    cs[55u64] = 0x028u16
+    cs[73u64] = 0x110u16
+    cs[0u64] = 0x103u16
+    cs[13u64] = 0x04cu16
+    cs[43u64] = 0x0c1u16
+    cs[12u64] = 0x013u16
+    cs[30u64] = 0x00fu16
+    let s = make_state_from_cands(t, cs)
+    assert step_sk_loops(t, mut s)
+    assert s.cands[0u64] == 0x100u16
+    assert s.cands[13u64] == 0x040u16
+    assert s.cands[43u64] == 0x001u16
+    assert s.cands[12u64] == 0x013u16
+    assert s.cands[30u64] == 0x00fu16
+    assert !s.contradiction
+    assert !step_sk_loops(t, mut s)
+}
+
+test "grouped x-cycles eliminates using mini-row group strong link" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    let cells = [0u64, 1u64, 4u64, 11u64, 12u64, 16u64, 18u64, 19u64, 23u64, 24u64, 26u64, 29u64, 30u64, 35u64, 37u64, 40u64, 45u64, 50u64, 51u64, 52u64, 56u64, 59u64, 61u64, 64u64, 67u64, 71u64, 72u64, 75u64, 78u64]
+    for i in 0u64..29u64 {
+        let idx = cells[i]
+        if idx < 81u64 {
+            let r = idx / 9u64
+            let c = idx % 9u64
+            let extra = 1u16 << (1u64 + ((r + c) % 8u64)).to_u16()
+            cs[idx] = 0x001u16 | extra
+        }
+    }
+    let s = make_state_from_cands(t, cs)
+    assert !step_simple_colouring(t, mut s)
+    assert step_grouped_x_cycles(t, mut s)
+    assert s.cands[19u64] == 0x010u16
+    for i in 0u64..29u64 {
+        let idx = cells[i]
+        if idx < 81u64 && idx != 19u64 {
+            assert s.cands[idx] == cs[idx]
+        }
+    }
+    assert !s.contradiction
+    assert !step_grouped_x_cycles(t, mut s)
+}
+
+test "aic type 1 and type 2 eliminate accurately" {
+    let t = Tables.build()
+    // Type 1: mixed bivalue + bilocation chain
+    let cs1 = [0u16; 81]
+    cs1[0u64] = 0x003u16
+    cs1[5u64] = 0x181u16
+    cs1[7u64] = 0x061u16
+    cs1[41u64] = 0x031u16
+    cs1[44u64] = 0x005u16
+    cs1[54u64] = 0x01au16
+    cs1[62u64] = 0x006u16
+    cs1[63u64] = 0x062u16
+    cs1[64u64] = 0x182u16
+    cs1[68u64] = 0x00bu16
+    let s1 = make_state_from_cands(t, cs1)
+    assert step_aic(t, mut s1)
+    assert s1.cands[5u64] == 0x180u16
+    assert s1.cands[7u64] == 0x061u16
+    assert !step_aic(t, mut s1)
+
+    // Type 2: endpoints seeing each other eliminate cross-digits
+    let cs2 = [0u16; 81]
+    cs2[0u64] = 0x019u16
+    cs2[5u64] = 0x029u16
+    cs2[8u64] = 0x049u16
+    cs2[27u64] = 0x003u16
+    cs2[32u64] = 0x00au16
+    let s2 = make_state_from_cands(t, cs2)
+    assert step_aic(t, mut s2)
+    assert s2.cands[0u64] == 0x011u16
+    assert s2.cands[5u64] == 0x028u16
+    assert s2.cands[8u64] == 0x049u16
+    assert !s2.contradiction
+}
+
+test "aic with groups combines bivalue link and box-line group strong link" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[0u64] = 0x00du16
+    cs[1u64] = 0x031u16
+    cs[4u64] = 0x003u16
+    cs[7u64] = 0x0c1u16
+    cs[20u64] = 0x043u16
+    cs[47u64] = 0x182u16
+    cs[49u64] = 0x00eu16
+    cs[65u64] = 0x00eu16
+    cs[76u64] = 0x032u16
+    let s = make_state_from_cands(t, cs)
+    assert step_aic_groups(t, mut s)
+    assert s.cands[20u64] == 0x041u16
+    assert s.cands[47u64] == 0x182u16
+    assert !s.contradiction
+    assert !step_aic_groups(t, mut s)
+}
+
+test "aic with alss solves 3-als xy-wing impossible for als-xz" {
+    let t = Tables.build()
+    // Full-candidate background ensures zero accidental conjugate pairs or extra ALSs
+    let cs = [0x1ffu16; 81]
+    // ALS A (Row 0, Size 3, union {1,2,4,9}): RCC X=2 at r0c3, Z=1 at {r0c0,r0c3,r0c8}
+    cs[0u64] = 0x109u16
+    cs[3u64] = 0x10bu16
+    cs[8u64] = 0x109u16
+    // ALS B (Col 3, Size 2, union {2,3,5}): RCC X=2 at {r3c3,r6c3}, RCC Y=3 at r6c3
+    cs[30u64] = 0x012u16
+    cs[57u64] = 0x016u16
+    // ALS C (Row 6, Size 3, union {1,3,7,8}): RCC Y=3 at {r6c6,r6c7,r6c8}, Z=1 at r6c6
+    cs[60u64] = 0x0c5u16
+    cs[61u64] = 0x0c4u16
+    cs[62u64] = 0x0c4u16
+    // Target r0c6 sees Z=1 in A (Row 0) and C (Col 6) -> loses 1; controls r0c5 & r4c6 stay untouched
+    cs[6u64] = 0x031u16
+    cs[5u64] = 0x0c1u16
+    cs[42u64] = 0x109u16
+    let s_xz = make_state_from_cands(t, cs)
+    assert !step_als_xz(t, mut s_xz)
+    let s = make_state_from_cands(t, cs)
+    assert step_aic_als(t, mut s)
+    assert s.cands[6u64] == 0x030u16
+    assert s.cands[5u64] == 0x0c1u16
+    assert s.cands[42u64] == 0x109u16
+    assert !s.contradiction
+    assert !step_aic_als(t, mut s)
+}
+
+test "aic with urs chains 2-guardian UR strong link plus type 1 and type 4" {
+    let t = Tables.build()
+    // 2-guardian UR strong link chained with bivalue links (full background = zero accidental conjugate pairs or extra 2-guardian URs)
+    let cs = [0x1ffu16; 81]
+    cs[0u64] = 0x003u16  // {1,2}
+    cs[3u64] = 0x007u16  // {1,2,3} guardian (3, d=2)
+    cs[9u64] = 0x00bu16  // {1,2,4} guardian (9, d=3)
+    cs[12u64] = 0x003u16 // {1,2}
+    cs[15u64] = 0x018u16 // r1c6 {4,5}
+    cs[6u64] = 0x014u16  // r0c6 {3,5}
+    cs[1u64] = 0x064u16  // r0c1 {3,6,7} sees 3 & 6 -> loses 3 -> 0x060
+    cs[30u64] = 0x124u16 // r3c3 control -> untouched
+    let s = make_state_from_cands(t, cs)
+    assert step_aic_ur(t, mut s)
+    assert s.cands[1u64] == 0x060u16
+    assert s.cands[30u64] == 0x124u16
+    assert !s.contradiction
+
+    // UR Type 1
+    let cs1 = [0u16; 81]
+    cs1[0u64] = 0x003u16
+    cs1[3u64] = 0x003u16
+    cs1[9u64] = 0x003u16
+    cs1[12u64] = 0x013u16
+    cs1[13u64] = 0x017u16
+    let s1 = make_state_from_cands(t, cs1)
+    assert step_aic_ur(t, mut s1)
+    assert s1.cands[12u64] == 0x010u16
+    assert !step_aic_ur(t, mut s1)
+
+    // UR Type 4
+    let cs4 = [0u16; 81]
+    cs4[0u64] = 0x003u16
+    cs4[1u64] = 0x003u16
+    cs4[27u64] = 0x02bu16
+    cs4[28u64] = 0x04bu16
+    cs4[32u64] = 0x082u16
+    cs4[36u64] = 0x102u16
+    let s4 = make_state_from_cands(t, cs4)
+    assert step_aic_ur(t, mut s4)
+    assert s4.cands[27u64] == 0x029u16
+    assert s4.cands[28u64] == 0x049u16
+    assert !s4.contradiction
+}
+
+test "aic with exotic links ER bridge and almost-y-wing eliminate accurately" {
+    let t = Tables.build()
+    // Empty Rectangle bridge with bivalue cell
+    let cs1 = [0u16; 81]
+    cs1[0u64] = 0x01du16
+    cs1[1u64] = 0x025u16
+    cs1[9u64] = 0x01du16
+    cs1[18u64] = 0x01du16
+    cs1[5u64] = 0x065u16
+    cs1[36u64] = 0x003u16
+    cs1[41u64] = 0x083u16
+    cs1[42u64] = 0x103u16
+    let s1 = make_state_from_cands(t, cs1)
+    assert step_aic_exotic(t, mut s1)
+    assert s1.cands[36u64] == 0x002u16
+    assert s1.cands[41u64] == 0x081u16
+    assert !step_aic_exotic(t, mut s1)
+
+    // Almost-Y-Wing exotic chain (full-candidate background = zero accidental conjugate pairs):
+    // Pivot P=0 (r0c0)={0,1,3} (K=3), pincers P1=3 (r0c3)={0,2}, P2=10 (r1c1)={1,2},
+    // common peer E=12 (r1c3)={2,3} (bivalue!).
+    // Chain: !(0,3) =[Almost-Y-Wing]=> !(12,2) =[bivalue]=> (12,3) -> eliminates 3 from common peer T=9 (r1c0).
+    let cs2 = [0x1ffu16; 81]
+    cs2[0u64] = 0x00bu16  // P {0,1,3}
+    cs2[3u64] = 0x005u16  // P1 {0,2}
+    cs2[10u64] = 0x006u16 // P2 {1,2}
+    cs2[12u64] = 0x00cu16 // E {2,3}
+    cs2[9u64] = 0x068u16  // T {3,5,6} -> loses 3 -> 0x060
+    let s2 = make_state_from_cands(t, cs2)
+    assert step_aic_exotic(t, mut s2)
+    assert s2.cands[9u64] == 0x060u16
+    assert s2.cands[0u64] == 0x00bu16
+    assert !s2.contradiction
+}
+
+test "digit forcing chains eliminates shared ON/OFF consequences" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[0u64] = 0x003u16
+    cs[20u64] = 0x003u16
+    cs[3u64] = 0x021u16
+    cs[21u64] = 0x011u16
+    cs[27u64] = 0x011u16
+    cs[29u64] = 0x021u16
+    cs[30u64] = 0x0f0u16
+    cs[12u64] = 0x0c0u16
+    cs[32u64] = 0x0c0u16
+    cs[13u64] = 0x0f0u16
+    cs[14u64] = 0x0f0u16
+    cs[36u64] = 0x0f0u16
+    cs[38u64] = 0x0f0u16
+    cs[40u64] = 0x0f0u16
+    cs[41u64] = 0x0f0u16
+    cs[7u64] = 0x0f2u16
+    cs[8u64] = 0x0f2u16
+    cs[25u64] = 0x0f2u16
+    cs[26u64] = 0x0f2u16
+    cs[43u64] = 0x0f2u16
+    cs[44u64] = 0x0f2u16
+    cs[63u64] = 0x0f2u16
+    cs[65u64] = 0x0f2u16
+    cs[67u64] = 0x0f2u16
+    cs[68u64] = 0x0f2u16
+    cs[72u64] = 0x0f2u16
+    cs[74u64] = 0x0f2u16
+    cs[76u64] = 0x0f2u16
+    cs[77u64] = 0x0f2u16
+    let s = make_state_from_cands(t, cs)
+    assert !step_naked_single(t, mut s)
+    assert !step_hidden_single(t, mut s)
+    assert step_digit_forcing_chains(t, mut s)
+    assert s.cands[30u64] == 0x0c0u16
+    for i in 0u64..81u64 {
+        if i != 30u64 {
+            assert s.cands[i] == cs[i]
+        }
+    }
+    assert !s.contradiction
+}
+
+test "nishio forcing chains detects cell-empty and unit-zero contradictions" {
+    let t = Tables.build()
+    // 1. Direct cell-empty contradiction
+    let cs1 = [0u16; 81]
+    cs1[0u64] = 0x003u16
+    cs1[1u64] = 0x005u16
+    cs1[10u64] = 0x00cu16
+    cs1[11u64] = 0x018u16
+    cs1[18u64] = 0x011u16
+    cs1[19u64] = 0x062u16
+    cs1[20u64] = 0x062u16
+    let b1_guards = [3u64, 4u64, 12u64, 13u64, 21u64, 22u64]
+    for i in 0u64..6u64 { cs1[b1_guards[i]] = 0x077u16 }
+    let b3_guards = [27u64, 28u64, 29u64, 36u64, 37u64, 38u64]
+    for i in 0u64..6u64 { cs1[b3_guards[i]] = 0x07bu16 }
+    let s1 = make_state_from_cands(t, cs1)
+    assert step_nishio_forcing_chains(t, mut s1)
+    assert s1.cands[0u64] == 0x002u16
+    assert !s1.contradiction
+    assert step_naked_single(t, mut s1)
+
+    // 2. Unit-zero contradiction
+    let cs2 = [0u16; 81]
+    cs2[0u64] = 0x031u16
+    cs2[3u64] = 0x0c1u16
+    let r0_rest = [1u64, 2u64, 4u64, 5u64, 6u64, 7u64, 8u64, 15u64, 16u64, 17u64]
+    for i in 0u64..10u64 { cs2[r0_rest[i]] = 0x1feu16 }
+    let full_guards = [10u64, 11u64, 13u64, 14u64, 28u64, 29u64, 46u64, 47u64, 49u64, 50u64]
+    for i in 0u64..10u64 { cs2[full_guards[i]] = 0x1ffu16 }
+    cs2[27u64] = 0x003u16
+    cs2[36u64] = 0x005u16
+    cs2[39u64] = 0x005u16
+    cs2[45u64] = 0x036u16
+    cs2[48u64] = 0x0c4u16
+    let s2 = make_state_from_cands(t, cs2)
+    assert step_nishio_forcing_chains(t, mut s2)
+    assert s2.cands[27u64] == 0x002u16
+    assert !s2.contradiction
+}
+
+test "cell forcing chains triple cell forcing eliminates common candidate" {
+    let t = Tables.build()
+    let full = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8,
+        4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 1u8, 2u8, 3u8,
+        7u8, 8u8, 9u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8,
+        5u8, 1u8, 2u8, 6u8, 3u8, 4u8, 9u8, 7u8, 8u8,
+        6u8, 3u8, 4u8, 8u8, 9u8, 7u8, 5u8, 1u8, 2u8,
+        9u8, 7u8, 8u8, 2u8, 1u8, 5u8, 6u8, 3u8, 4u8,
+        2u8, 4u8, 1u8, 5u8, 6u8, 8u8, 3u8, 9u8, 7u8,
+        3u8, 6u8, 5u8, 9u8, 7u8, 2u8, 8u8, 4u8, 1u8,
+        8u8, 9u8, 7u8, 3u8, 4u8, 1u8, 2u8, 6u8, 5u8
+    ]
+    let cs = [0u16; 81]
+    let row_used = [0u16; 16]
+    let col_used = [0u16; 16]
+    for i in 0u64..81u64 {
+        let r = i / 9u64
+        let c = i % 9u64
+        if (r >= 3u64 && r <= 5u64) || (c >= 3u64 && c <= 5u64) {
+            let bit = 1u16 << (full[i].to_u16() - 1u16)
+            row_used[r & 15u64] = row_used[r & 15u64] | bit
+            col_used[c & 15u64] = col_used[c & 15u64] | bit
+        }
+    }
+    for i in 0u64..81u64 {
+        let r = i / 9u64
+        let c = i % 9u64
+        if (r < 3u64 || r > 5u64) && (c < 3u64 || c > 5u64) {
+            cs[i] = 0x1ffu16 & (~(row_used[r & 15u64] | col_used[c & 15u64]))
+        }
+    }
+    cs[0u64] = 0x007u16
+    cs[6u64] = 0x041u16
+    cs[54u64] = 0x006u16
+    cs[62u64] = 0x044u16
+    cs[11u64] = 0x014u16
+    cs[17u64] = 0x030u16
+    cs[80u64] = 0x060u16
+    cs[60u64] = 0x00fu16
+    cs[78u64] = 0x0c2u16
+    let s = make_state_from_cands(t, cs)
+    for i in 0u64..81u64 {
+        if cs[i] == 0u16 { s.grid[i] = full[i] }
+    }
+    assert step_cell_forcing_chains(t, mut s)
+    assert s.cands[78u64] == 0x082u16
+    assert s.cands[8u64] == 0x105u16  // r0c8 (Box 2 ∩ Col 8) also sees r0c6, r6c8, r8c8 -> loses 7
+    assert s.cands[26u64] == 0x130u16 // r2c8 (Box 2 ∩ Col 8) also sees r0c6, r6c8, r8c8 -> loses 7
+    for i in 0u64..81u64 {
+        if i != 78u64 && i != 8u64 && i != 26u64 { assert s.cands[i] == cs[i] }
+    }
+    assert !s.contradiction
+}
+
+test "unit forcing chains 3-position row unit eliminates distant candidate" {
+    let t = Tables.build()
+    let cs = [0x1ffu16; 81]
+    cs[1u64] = 0x1feu16
+    cs[2u64] = 0x1feu16
+    cs[4u64] = 0x1feu16
+    cs[5u64] = 0x1feu16
+    cs[7u64] = 0x1feu16
+    cs[8u64] = 0x1feu16
+    cs[0u64] = 0x007u16
+    cs[3u64] = 0x00bu16
+    cs[6u64] = 0x00du16
+    cs[63u64] = 0x101u16
+    cs[39u64] = 0x011u16
+    cs[43u64] = 0x110u16
+    cs[60u64] = 0x101u16
+    cs[70u64] = 0x1c0u16
+    cs[64u64] = 0x1c0u16
+    cs[53u64] = 0x1c0u16
+    cs[80u64] = 0x1c0u16
+    let s = make_state_from_cands(t, cs)
+    assert step_unit_forcing_chains(t, mut s)
+    assert s.cands[70u64] == 0x0c0u16
+    assert s.cands[64u64] == 0x1c0u16
+    assert s.cands[53u64] == 0x1c0u16
+    assert s.cands[80u64] == 0x1c0u16
+    assert !s.contradiction
+    assert !step_unit_forcing_chains(t, mut s)
+}
+
+test "exotic als size-4 als-xz eliminates Z impossible for size-3 als-xz" {
+    let t = Tables.build()
+    let cs = [0x1ffu16; 81]
+    // Size-4 ALS A (Row 0, union {1,2,3,4,5}): no 1-, 2-, or 3-cell subset is an ALS
+    cs[0u64] = 0x00eu16
+    cs[3u64] = 0x016u16
+    cs[4u64] = 0x019u16
+    cs[5u64] = 0x007u16
+    // Size-2 ALS B (Col 3, union {1,5,6}): RCC X=5, Z=1
+    cs[12u64] = 0x030u16
+    cs[48u64] = 0x021u16
+    // Target r2c3 (21) sees r0c4, r0c5 (Box 1) and r5c3 (Col 3) -> loses 1
+    cs[21u64] = 0x1c1u16
+    cs[8u64] = 0x1e1u16
+    cs[13u64] = 0x1e1u16
+    cs[52u64] = 0x1e1u16
+
+    let s_xz = make_state_from_cands(t, cs)
+    assert !step_als_xz(t, mut s_xz)
+
+    let s = make_state_from_cands(t, cs)
+    assert step_exotic_als(t, mut s)
+    assert s.cands[21u64] == 0x1c0u16
+    assert s.cands[8u64] == 0x1e1u16
+    assert s.cands[13u64] == 0x1e1u16
+    assert s.cands[52u64] == 0x1e1u16
+    assert !s.contradiction
+    assert !step_exotic_als(t, mut s)
+}
+
+test "exotic als 3-als als-xy-wing eliminates Z without accidental interference" {
+    let t = Tables.build()
+    let cs = [0x1ffu16; 81]
+    cs[0u64] = 0x005u16
+    cs[4u64] = 0x007u16
+    cs[31u64] = 0x012u16
+    cs[58u64] = 0x01au16
+    cs[54u64] = 0x060u16
+    cs[60u64] = 0x061u16
+    cs[61u64] = 0x068u16
+    cs[6u64] = 0x181u16
+    cs[5u64] = 0x191u16
+    cs[33u64] = 0x191u16
+
+    let s_xz = make_state_from_cands(t, cs)
+    assert !step_als_xz(t, mut s_xz)
+
+    let s = make_state_from_cands(t, cs)
+    assert step_exotic_als(t, mut s)
+    assert s.cands[6u64] == 0x180u16
+    assert s.cands[5u64] == 0x191u16
+    assert s.cands[33u64] == 0x191u16
+    assert !s.contradiction
+    assert !step_exotic_als(t, mut s)
+}
+
+test "franken swordfish 2 rows plus box covered by 3 cols eliminates outside base" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[3u64] = 0x003u16
+    cs[4u64] = 0x003u16
+    cs[31u64] = 0x005u16
+    cs[32u64] = 0x005u16
+    cs[57u64] = 0x009u16
+    cs[66u64] = 0x009u16
+    cs[68u64] = 0x011u16
+    cs[76u64] = 0x011u16
+    cs[12u64] = 0x021u16
+    cs[40u64] = 0x021u16
+    cs[50u64] = 0x021u16
+    cs[9u64] = 0x041u16
+    cs[15u64] = 0x041u16
+    cs[37u64] = 0x041u16
+    cs[43u64] = 0x041u16
+    cs[47u64] = 0x081u16
+    cs[53u64] = 0x081u16
+    cs[54u64] = 0x081u16
+    cs[64u64] = 0x101u16
+    cs[74u64] = 0x101u16
+
+    let s = make_state_from_cands(t, cs)
+    assert step_franken_swordfish(t, mut s)
+    assert s.cands[12u64] == 0x020u16
+    assert s.cands[40u64] == 0x020u16
+    assert s.cands[50u64] == 0x020u16
+    for i in 0u64..81u64 {
+        if i != 12u64 && i != 40u64 && i != 50u64 {
+            assert s.cands[i] == cs[i]
+        }
+    }
+    assert !s.contradiction
+}
+
+test "franken swordfish box cover performs endo-elimination and cover eliminations" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[0u64] = 0x003u16
+    cs[1u64] = 0x003u16
+    cs[2u64] = 0x003u16
+    cs[27u64] = 0x005u16
+    cs[30u64] = 0x005u16
+    cs[57u64] = 0x009u16
+    cs[66u64] = 0x009u16
+    cs[11u64] = 0x011u16
+    cs[36u64] = 0x011u16
+    cs[48u64] = 0x011u16
+    cs[14u64] = 0x021u16
+    cs[17u64] = 0x021u16
+    cs[40u64] = 0x021u16
+    cs[43u64] = 0x021u16
+    cs[50u64] = 0x041u16
+    cs[53u64] = 0x041u16
+    cs[60u64] = 0x041u16
+    cs[70u64] = 0x041u16
+
+    let s = make_state_from_cands(t, cs)
+    assert step_franken_swordfish(t, mut s)
+    assert s.cands[0u64] == 0x002u16
+    assert s.cands[11u64] == 0x010u16
+    assert s.cands[36u64] == 0x010u16
+    assert s.cands[48u64] == 0x010u16
+    for i in 0u64..81u64 {
+        if i != 0u64 && i != 11u64 && i != 36u64 && i != 48u64 {
+            assert s.cands[i] == cs[i]
+        }
+    }
+    assert !s.contradiction
+}
+
+test "pattern overlay eliminates zero-template candidate and forces all-template cell" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[49u64] = 0x003u16
+    cs[50u64] = 0x007u16
+    cs[56u64] = 0x005u16
+    cs[58u64] = 0x009u16
+    cs[67u64] = 0x011u16
+    cs[71u64] = 0x021u16
+    cs[74u64] = 0x041u16
+    cs[80u64] = 0x081u16
+
+    let s = make_state_from_cands(t, cs)
+    s.grid[0u64] = 1u8
+    s.grid[12u64] = 1u8
+    s.grid[24u64] = 1u8
+    s.grid[28u64] = 1u8
+    s.grid[43u64] = 1u8
+
+    assert step_pattern_overlay(t, mut s)
+    assert s.cands[49u64] == 0x002u16
+    assert s.cands[50u64] == 0x001u16
+    assert s.cands[56u64] == 0x005u16
+    assert s.cands[58u64] == 0x009u16
+    assert s.cands[67u64] == 0x011u16
+    assert s.cands[71u64] == 0x021u16
+    assert s.cands[74u64] == 0x041u16
+    assert s.cands[80u64] == 0x081u16
+    assert !s.contradiction
+    assert !step_pattern_overlay(t, mut s)
+}
+
+test "aligned pair exclusion eliminates via 1-cell, 2-cell, and 3-cell common-peer subsets" {
+    let t = Tables.build()
+
+    // 1. 1-cell exclusion subsets
+    let cs1 = [0u16; 81]
+    cs1[0u64] = 0x007u16
+    cs1[1u64] = 0x00eu16
+    cs1[3u64] = 0x003u16
+    cs1[9u64] = 0x005u16
+    cs1[10u64] = 0x009u16
+    let s1 = make_state_from_cands(t, cs1)
+    assert step_aligned_pair_exclusion(t, mut s1)
+    assert s1.cands[0u64] == 0x006u16
+    assert s1.cands[1u64] == 0x00eu16
+    assert s1.cands[3u64] == 0x003u16
+    assert s1.cands[9u64] == 0x005u16
+    assert s1.cands[10u64] == 0x009u16
+    assert !s1.contradiction
+    assert !step_aligned_pair_exclusion(t, mut s1)
+
+    // 2. 2-cell seeing exclusion subset
+    let cs2 = [0u16; 81]
+    cs2[0u64] = 0x00bu16
+    cs2[1u64] = 0x006u16
+    cs2[2u64] = 0x007u16
+    cs2[9u64] = 0x007u16
+    let s2 = make_state_from_cands(t, cs2)
+    assert step_aligned_pair_exclusion(t, mut s2)
+    assert s2.cands[0u64] == 0x008u16
+    assert s2.cands[1u64] == 0x006u16
+    assert s2.cands[2u64] == 0x007u16
+    assert s2.cands[9u64] == 0x007u16
+    assert !s2.contradiction
+    assert !step_aligned_pair_exclusion(t, mut s2)
+
+    // 3. 3-cell mutually-seeing exclusion subset
+    let cs3 = [0u16; 81]
+    cs3[0u64] = 0x011u16
+    cs3[1u64] = 0x006u16
+    cs3[2u64] = 0x00bu16
+    cs3[9u64] = 0x00du16
+    cs3[10u64] = 0x00eu16
+    let s3 = make_state_from_cands(t, cs3)
+    assert step_aligned_pair_exclusion(t, mut s3)
+    assert s3.cands[0u64] == 0x010u16
+    assert s3.cands[1u64] == 0x006u16
+    assert s3.cands[2u64] == 0x00bu16
+    assert s3.cands[9u64] == 0x00du16
+    assert s3.cands[10u64] == 0x00eu16
+    assert !s3.contradiction
+    assert !step_aligned_pair_exclusion(t, mut s3)
+}
+
+test "exocet junior band and stack eliminations" {
+    let t = Tables.build()
+
+    // 1. Band orientation
+    let cs = [0u16; 81]
+    cs[0u64] = 0x00fu16
+    cs[1u64] = 0x007u16
+    cs[12u64] = 0x017u16
+    cs[21u64] = 0x030u16
+    cs[25u64] = 0x043u16
+    cs[29u64] = 0x009u16
+    cs[48u64] = 0x001u16
+    cs[52u64] = 0x001u16
+    cs[61u64] = 0x002u16
+    cs[66u64] = 0x004u16
+    cs[70u64] = 0x004u16
+    cs[79u64] = 0x008u16
+    let s = make_state_from_cands(t, cs)
+    s.grid[2u64] = 9u8
+    s.grid[16u64] = 8u8
+    s.grid[38u64] = 2u8
+    assert step_exocet(t, mut s)
+    assert s.cands[0u64] == 0x003u16
+    assert s.cands[1u64] == 0x003u16
+    assert s.cands[12u64] == 0x003u16
+    assert s.cands[25u64] == 0x003u16
+    assert s.cands[21u64] == 0x030u16
+    assert s.cands[29u64] == 0x009u16
+    assert !s.contradiction
+    assert !step_exocet(t, mut s)
+
+    // 2. Stack orientation
+    let cs2 = [0u16; 81]
+    cs2[40u64] = 0x070u16
+    cs2[49u64] = 0x0e0u16
+    cs2[23u64] = 0x170u16
+    cs2[21u64] = 0x003u16
+    cs2[66u64] = 0x0a2u16
+    cs2[68u64] = 0x004u16
+    cs2[27u64] = 0x010u16
+    cs2[24u64] = 0x010u16
+    cs2[28u64] = 0x020u16
+    cs2[70u64] = 0x020u16
+    cs2[20u64] = 0x040u16
+    cs2[29u64] = 0x080u16
+    cs2[71u64] = 0x080u16
+    let s2 = make_state_from_cands(t, cs2)
+    assert step_exocet(t, mut s2)
+    assert s2.cands[40u64] == 0x030u16
+    assert s2.cands[49u64] == 0x0a0u16
+    assert s2.cands[23u64] == 0x030u16
+    assert s2.cands[66u64] == 0x0a0u16
+    assert s2.cands[21u64] == 0x003u16
+    assert s2.cands[68u64] == 0x004u16
+    assert s2.cands[20u64] == 0x040u16
+    assert !s2.contradiction
+    assert !step_exocet(t, mut s2)
+}
+
+test "double exocet band and stack fire target stripping, rule 1, and rule 2" {
+    let t = Tables.build()
+
+    // 1. Band-oriented 4-digit Double Exocet
+    let cs1 = [0u16; 81]
+    cs1[1u64] = 0x003u16
+    cs1[2u64] = 0x007u16
+    cs1[10u64] = 0x00cu16
+    cs1[11u64] = 0x00cu16
+    cs1[21u64] = 0x030u16
+    cs1[24u64] = 0x030u16
+    cs1[12u64] = 0x01fu16
+    cs1[15u64] = 0x023u16
+    cs1[3u64] = 0x01du16
+    cs1[6u64] = 0x048u16
+    cs1[27u64] = 0x011u16
+    cs1[39u64] = 0x011u16
+    cs1[33u64] = 0x011u16
+    cs1[45u64] = 0x016u16
+    cs1[57u64] = 0x012u16
+    cs1[69u64] = 0x014u16
+    cs1[63u64] = 0x018u16
+    cs1[75u64] = 0x018u16
+    cs1[17u64] = 0x041u16
+    cs1[8u64] = 0x048u16
+    cs1[22u64] = 0x044u16
+    cs1[28u64] = 0x041u16
+    cs1[43u64] = 0x081u16
+    cs1[49u64] = 0x042u16
+    cs1[65u64] = 0x044u16
+    cs1[80u64] = 0x048u16
+    cs1[46u64] = 0x041u16
+
+    let s1 = make_state_from_cands(t, cs1)
+    assert step_double_exocet(t, mut s1)
+    assert s1.cands[12u64] == 0x007u16
+    assert s1.cands[15u64] == 0x003u16
+    assert s1.cands[3u64] == 0x00cu16
+    assert s1.cands[6u64] == 0x008u16
+    assert s1.cands[17u64] == 0x040u16
+    assert s1.cands[8u64] == 0x040u16
+    assert s1.cands[22u64] == 0x040u16
+    assert s1.cands[28u64] == 0x040u16
+    assert s1.cands[43u64] == 0x080u16
+    assert s1.cands[49u64] == 0x040u16
+    assert s1.cands[65u64] == 0x040u16
+    assert s1.cands[80u64] == 0x040u16
+    assert s1.cands[46u64] == 0x041u16
+    assert s1.cands[45u64] == 0x016u16
+    assert !s1.contradiction
+
+    // 2. Stack-oriented 4-digit Double Exocet
+    let cs2 = [0u16; 81]
+    cs2[4u64] = 0x030u16
+    cs2[13u64] = 0x030u16
+    cs2[5u64] = 0x0c0u16
+    cs2[14u64] = 0x0c0u16
+    cs2[39u64] = 0x003u16
+    cs2[66u64] = 0x003u16
+    cs2[41u64] = 0x130u16
+    cs2[68u64] = 0x031u16
+    cs2[40u64] = 0x0c2u16
+    cs2[67u64] = 0x0c4u16
+    cs2[18u64] = 0x011u16
+    cs2[37u64] = 0x011u16
+    cs2[20u64] = 0x021u16
+    cs2[69u64] = 0x021u16
+    cs2[24u64] = 0x041u16
+    cs2[43u64] = 0x041u16
+    cs2[25u64] = 0x081u16
+    cs2[71u64] = 0x081u16
+    cs2[77u64] = 0x031u16
+    cs2[31u64] = 0x0c1u16
+    cs2[0u64] = 0x011u16
+    cs2[73u64] = 0x012u16
+    cs2[33u64] = 0x021u16
+    cs2[53u64] = 0x081u16
+    cs2[56u64] = 0x011u16
+
+    let s2 = make_state_from_cands(t, cs2)
+    assert step_double_exocet(t, mut s2)
+    assert s2.cands[41u64] == 0x030u16
+    assert s2.cands[68u64] == 0x030u16
+    assert s2.cands[40u64] == 0x0c0u16
+    assert s2.cands[67u64] == 0x0c0u16
+    assert s2.cands[77u64] == 0x001u16
+    assert s2.cands[31u64] == 0x001u16
+    assert s2.cands[0u64] == 0x001u16
+    assert s2.cands[73u64] == 0x002u16
+    assert s2.cands[33u64] == 0x001u16
+    assert s2.cands[53u64] == 0x001u16
+    assert s2.cands[56u64] == 0x011u16
+    assert !s2.contradiction
+}
+
+test "sue de coq eliminates classic row-box and extended col-box subsets" {
+    let t = Tables.build()
+
+    // Part 1: Classic 2+1+1 row-box Sue-de-Coq (Box 0, Row 0)
+    let cs1 = [0u16; 81]
+    cs1[0u64] = 0x007u16
+    cs1[1u64] = 0x00eu16
+    cs1[2u64] = 0x03fu16
+    cs1[4u64] = 0x003u16
+    cs1[6u64] = 0x04fu16
+    cs1[10u64] = 0x00cu16
+    cs1[19u64] = 0x08fu16
+    let s1 = make_state_from_cands(t, cs1)
+    assert step_sue_de_coq(t, mut s1)
+    assert s1.cands[2u64] == 0x030u16
+    assert s1.cands[6u64] == 0x04cu16
+    assert s1.cands[19u64] == 0x083u16
+    assert s1.cands[0u64] == 0x007u16
+    assert s1.cands[1u64] == 0x00eu16
+    assert s1.cands[4u64] == 0x003u16
+    assert s1.cands[10u64] == 0x00cu16
+    assert !s1.contradiction
+
+    // Part 2: Extended 3+2+1 col-box Sue-de-Coq with extra u_rem digit (Box 4, Col 4)
+    let cs2 = [0u16; 81]
+    cs2[31u64] = 0x023u16
+    cs2[40u64] = 0x02eu16
+    cs2[49u64] = 0x01cu16
+    cs2[4u64] = 0x003u16
+    cs2[13u64] = 0x006u16
+    cs2[67u64] = 0x07du16
+    cs2[39u64] = 0x018u16
+    cs2[41u64] = 0x0bbu16
+    let s2 = make_state_from_cands(t, cs2)
+    assert step_sue_de_coq(t, mut s2)
+    assert s2.cands[67u64] == 0x058u16
+    assert s2.cands[41u64] == 0x083u16
+    assert s2.cands[31u64] == 0x023u16
+    assert s2.cands[40u64] == 0x02eu16
+    assert s2.cands[49u64] == 0x01cu16
+    assert s2.cands[4u64] == 0x003u16
+    assert s2.cands[13u64] == 0x006u16
+    assert s2.cands[39u64] == 0x018u16
+    assert !s2.contradiction
+}
+
+test "death blossom 2-petal and 3-petal eliminate shared target z" {
+    let t = Tables.build()
+
+    // 1. 2-petal Death Blossom
+    let cs1 = [0x1ffu16; 81]
+    cs1[0u64] = 0x003u16
+    cs1[3u64] = 0x005u16
+    cs1[4u64] = 0x104u16
+    cs1[27u64] = 0x00au16
+    cs1[36u64] = 0x108u16
+    cs1[40u64] = 0x1f0u16
+    let s1 = make_state_from_cands(t, cs1)
+    assert step_death_blossom(t, mut s1)
+    assert s1.cands[40u64] == 0x0f0u16
+    for i in 0u64..81u64 {
+        if i != 40u64 { assert s1.cands[i] == cs1[i] }
+    }
+    assert !s1.contradiction
+    assert !step_death_blossom(t, mut s1)
+
+    // 2. 3-petal Death Blossom
+    let cs2 = [0x1ffu16; 81]
+    cs2[0u64] = 0x007u16
+    cs2[3u64] = 0x009u16
+    cs2[4u64] = 0x108u16
+    cs2[45u64] = 0x012u16
+    cs2[36u64] = 0x110u16
+    cs2[27u64] = 0x024u16
+    cs2[30u64] = 0x120u16
+    cs2[40u64] = 0x1f0u16
+    let s2 = make_state_from_cands(t, cs2)
+    assert step_death_blossom(t, mut s2)
+    assert s2.cands[40u64] == 0x0f0u16
+    for i in 0u64..81u64 {
+        if i != 40u64 { assert s2.cands[i] == cs2[i] }
+    }
+    assert !s2.contradiction
+    assert !step_death_blossom(t, mut s2)
+}
+
+test "bowmans bingo pointing pair and naked pair cascade reaches contradiction" {
+    let t = Tables.build()
+    let cs = [0x1ffu16; 81]
+    cs[0u64] = 0x003u16
+    cs[1u64] = 0x1c0u16
+    cs[2u64] = 0x1c0u16
+    cs[6u64] = 0x0c4u16
+    cs[7u64] = 0x0c4u16
+    cs[9u64] = 0x005u16
+    cs[3u64] = 0x1fbu16
+    cs[13u64] = 0x1fbu16
+    cs[14u64] = 0x1fbu16
+    cs[21u64] = 0x1fbu16
+    cs[22u64] = 0x1fbu16
+    cs[23u64] = 0x1fbu16
+
+    let s_nfc = make_state_from_cands(t, cs)
+    assert !step_naked_single(t, mut s_nfc)
+    assert !step_hidden_single(t, mut s_nfc)
+    assert !step_pointing(t, mut s_nfc)
+    assert !step_box_line(t, mut s_nfc)
+    assert !step_naked_pair(t, mut s_nfc)
+    assert !step_hidden_pair(t, mut s_nfc)
+    assert !step_nishio_forcing_chains(t, mut s_nfc)
+
+    let s = make_state_from_cands(t, cs)
+    assert step_bowmans_bingo(t, mut s)
+    assert s.cands[0u64] == 0x002u16
+    for i in 1u64..81u64 {
+        assert s.cands[i] == cs[i]
+    }
+    assert !s.contradiction
+    assert step_naked_single(t, mut s)
 }

@@ -1,0 +1,476 @@
+namespace sudoku
+
+// Core Human-Technique Solver state, bitmask helpers, and priority loop.
+// Individual strategy families live in sibling files under src/solver/:
+//   - basic.blood     (IDs 0..9)
+//   - bent_sets.blood (IDs 10..17)
+//   - fish.blood      (IDs 18..22)
+//   - chains.blood    (IDs 23..28)
+//   - aic.blood       (IDs 29..33)
+//   - forcing.blood   (IDs 34..37)
+//   - exotic.blood    (IDs 38..48)
+
+pub fn tech_name(id: u8) -> str {
+    if id == 0u8 { return "Naked Single" }
+    if id == 1u8 { return "Hidden Single" }
+    if id == 2u8 { return "Pointing Pairs/Triples" }
+    if id == 3u8 { return "Box/Line Reduction" }
+    if id == 4u8 { return "Naked Pair" }
+    if id == 5u8 { return "Hidden Pair" }
+    if id == 6u8 { return "Naked Triple" }
+    if id == 7u8 { return "Hidden Triple" }
+    if id == 8u8 { return "Naked Quad" }
+    if id == 9u8 { return "Hidden Quad" }
+    if id == 10u8 { return "Chute Remote Pairs" }
+    if id == 11u8 { return "Y-Wing" }
+    if id == 12u8 { return "W-Wing" }
+    if id == 13u8 { return "XYZ-Wing" }
+    if id == 14u8 { return "WXYZ-Wing" }
+    if id == 15u8 { return "Almost Locked Pairs/Triples" }
+    if id == 16u8 { return "Fireworks" }
+    if id == 17u8 { return "Twinned XY-Chains" }
+    if id == 18u8 { return "X-Wing Family" }
+    if id == 19u8 { return "Rectangle Elimination" }
+    if id == 20u8 { return "Swordfish" }
+    if id == 21u8 { return "Jellyfish" }
+    if id == 22u8 { return "Simple Colouring" }
+    if id == 23u8 { return "XY-Chains" }
+    if id == 24u8 { return "3D Medusa" }
+    if id == 25u8 { return "X-Cycles (Part 1)" }
+    if id == 26u8 { return "X-Cycles (Part 2)" }
+    if id == 27u8 { return "SK Loops" }
+    if id == 28u8 { return "Grouped X-Cycles" }
+    if id == 29u8 { return "Inference Chains (AIC)" }
+    if id == 30u8 { return "AIC with Groups" }
+    if id == 31u8 { return "AIC with ALSs" }
+    if id == 32u8 { return "AIC with URs" }
+    if id == 33u8 { return "AIC with Exotic Links" }
+    if id == 34u8 { return "Digit Forcing Chains" }
+    if id == 35u8 { return "Nishio Forcing Chains" }
+    if id == 36u8 { return "Cell Forcing Chains" }
+    if id == 37u8 { return "Unit Forcing Chains" }
+    if id == 38u8 { return "Almost Locked Sets (Exotic)" }
+    if id == 39u8 { return "Finned X-Wing" }
+    if id == 40u8 { return "Finned Swordfish" }
+    if id == 41u8 { return "Franken Swordfish" }
+    if id == 42u8 { return "Pattern Overlay" }
+    if id == 43u8 { return "Aligned Pair Exclusion" }
+    if id == 44u8 { return "Exocet" }
+    if id == 45u8 { return "Double Exocet" }
+    if id == 46u8 { return "Sue-de-Coq" }
+    if id == 47u8 { return "Death Blossom" }
+    if id == 48u8 { return "Bowman's Bingo" }
+    "Unknown"
+}
+
+pub fn tech_bit(id: u8) -> u64 {
+    1u64 << (id.to_u64() & 63u64)
+}
+
+pub struct SolverState {
+    grid: [u8; 81]
+    // Cell-centric: 9-bit candidate mask per cell (0 if placed)
+    cands: [u16; 128]
+    // Digit-centric: unit_dig[(u * 9 + d) & 255] = 9-bit mask of positions in unit u holding digit d
+    // Units 0..8 = rows, 9..17 = cols, 18..26 = boxes
+    unit_dig: [u16; 256]
+    // Bitmask of cells that currently have exactly 1 candidate (ready naked singles)
+    singles_lo: u64
+    singles_hi: u64
+    unsolved: u8
+    contradiction: bool
+}
+
+pub struct SolveReport {
+    solved: bool
+    contradiction: bool
+    unsolved_left: u8
+    used_mask: u64
+    max_tech: u8
+    counts: [u16; 64]
+    captured: bool
+    snapshot_grid: [u8; 81]
+    snapshot_cands: [u16; 128]
+    snapshot_after_cands: [u16; 128]
+    final_grid: [u8; 81]
+}
+
+@overflow(wrap)
+@inline
+fn set_single_bit(mut s: SolverState, c: u64) {
+    if c < 64u64 {
+        s.singles_lo = s.singles_lo | (1u64 << c)
+    } else {
+        s.singles_hi = s.singles_hi | (1u64 << (c - 64u64))
+    }
+}
+
+@overflow(wrap)
+@inline
+fn clear_single_bit(mut s: SolverState, c: u64) {
+    if c < 64u64 {
+        s.singles_lo = s.singles_lo & (~(1u64 << c))
+    } else {
+        s.singles_hi = s.singles_hi & (~(1u64 << (c - 64u64)))
+    }
+}
+
+// O(1) check whether two cells share a row, column, or box (false if a == b).
+@overflow(wrap)
+@inline
+fn cells_see(t: Tables, a: u64, b: u64) -> bool {
+    let am = a & 127u64
+    if b < 64u64 {
+        (t.peer_lo[am] & (1u64 << b)) != 0u64
+    } else {
+        (t.peer_hi[am] & (1u64 << (b - 64u64))) != 0u64
+    }
+}
+
+// Eliminates digit `d` (0..8) from cell `cell` (0..80), keeping both views in sync.
+// Returns true if an elimination occurred.
+@overflow(wrap)
+@inline
+fn elim_digit(t: Tables, mut s: SolverState, cell: u64, d: u64) -> bool {
+    let i = cell & 127u64
+    let bit = 1u16 << d.to_u16()
+    let old = s.cands[i]
+    if (old & bit) == 0u16 { return false }
+
+    let rem = old & (~bit)
+    s.cands[i] = rem
+
+    let r = t.cell_row[i].to_u64()
+    let c = t.cell_col[i].to_u64()
+    let bx = t.cell_box[i].to_u64()
+    let bp = t.cell_boxpos[i].to_u64()
+
+    let ri = (r * 9u64 + d) & 255u64
+    let ci = ((9u64 + c) * 9u64 + d) & 255u64
+    let bi = ((18u64 + bx) * 9u64 + d) & 255u64
+    s.unit_dig[ri] = s.unit_dig[ri] & (~(1u16 << c.to_u16()))
+    s.unit_dig[ci] = s.unit_dig[ci] & (~(1u16 << r.to_u16()))
+    s.unit_dig[bi] = s.unit_dig[bi] & (~(1u16 << bp.to_u16()))
+
+    if rem == 0u16 {
+        s.contradiction = true
+        clear_single_bit(mut s, i)
+    } else if (rem & (rem - 1u16)) == 0u16 {
+        set_single_bit(mut s, i)
+    }
+    true
+}
+
+// Eliminates all digits in `mask` from `cell`. Returns true if any candidate was removed.
+@overflow(wrap)
+@inline
+fn elim_mask(t: Tables, mut s: SolverState, cell: u64, mask: u16) -> bool {
+    let i = cell & 127u64
+    let hit = s.cands[i] & mask
+    if hit == 0u16 { return false }
+    let m = hit
+    while m != 0u16 {
+        let d = m.trailing_zeros().to_u64()
+        m = m & (m - 1u16)
+        let _ = elim_digit(t, mut s, i, d)
+    }
+    true
+}
+
+// Eliminates digit `d` (0..8) from every cell set in (mask_lo, mask_hi).
+// Returns true if at least one candidate was removed.
+@overflow(wrap)
+@inline
+fn elim_digit_in_bits(t: Tables, mut s: SolverState, mask_lo: u64, mask_hi: u64, d: u64) -> bool {
+    let changed = false
+    let dbit = 1u16 << d.to_u16()
+    let lo = mask_lo
+    while lo != 0u64 {
+        let c = lo.trailing_zeros() & 127u64
+        lo = lo & (lo - 1u64)
+        if (s.cands[c] & dbit) != 0u16 {
+            let _ = elim_digit(t, mut s, c, d)
+            changed = true
+        }
+    }
+    let hi = mask_hi
+    while hi != 0u64 {
+        let c = (64u64 + hi.trailing_zeros()) & 127u64
+        hi = hi & (hi - 1u64)
+        if (s.cands[c] & dbit) != 0u16 {
+            let _ = elim_digit(t, mut s, c, d)
+            changed = true
+        }
+    }
+    changed
+}
+
+// Places digit `d` (0..8) in `cell` and immediately eliminates `d` from all 20 peers.
+@overflow(wrap)
+fn place_digit(t: Tables, mut s: SolverState, cell: u64, d: u64) {
+    let i = cell & 127u64
+    let dbit = 1u16 << d.to_u16()
+    if (s.cands[i] & dbit) == 0u16 {
+        s.contradiction = true
+        return
+    }
+
+    let r = t.cell_row[i].to_u64()
+    let c = t.cell_col[i].to_u64()
+    let bx = t.cell_box[i].to_u64()
+    let bp = t.cell_boxpos[i].to_u64()
+
+    let r_clear = ~(1u16 << c.to_u16())
+    let c_clear = ~(1u16 << r.to_u16())
+    let b_clear = ~(1u16 << bp.to_u16())
+
+    let old = s.cands[i]
+    while old != 0u16 {
+        let dd = old.trailing_zeros().to_u64()
+        old = old & (old - 1u16)
+        let ri = (r * 9u64 + dd) & 255u64
+        let ci = ((9u64 + c) * 9u64 + dd) & 255u64
+        let bi = ((18u64 + bx) * 9u64 + dd) & 255u64
+        s.unit_dig[ri] = s.unit_dig[ri] & r_clear
+        s.unit_dig[ci] = s.unit_dig[ci] & c_clear
+        s.unit_dig[bi] = s.unit_dig[bi] & b_clear
+    }
+
+    s.cands[i] = 0u16
+    clear_single_bit(mut s, i)
+    if i < 81u64 {
+        s.grid[i] = (d + 1u64).to_u8()
+    }
+    s.unsolved = s.unsolved - 1u8
+
+    for k in 0u64..20u64 {
+        let p = t.peers[i][k].to_u64() & 127u64
+        if (s.cands[p] & dbit) != 0u16 {
+            let _ = elim_digit(t, mut s, p, d)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn SolverState.from_grid(t: Tables, puzzle: [u8; 81]) -> SolverState {
+    let s = SolverState {
+        grid: [0u8; 81]
+        cands: [0x1ffu16; 128]
+        unit_dig: [0x1ffu16; 256]
+        singles_lo: 0u64
+        singles_hi: 0u64
+        unsolved: 81u8
+        contradiction: false
+    }
+    for i in 81u64..128u64 {
+        s.cands[i] = 0u16
+    }
+    for i in 243u64..256u64 {
+        s.unit_dig[i] = 0u16
+    }
+    for i in 0u64..81u64 {
+        let v = puzzle[i]
+        if v >= 1u8 && v <= 9u8 {
+            place_digit(t, mut s, i, (v - 1u8).to_u64())
+            if s.contradiction { return s }
+        }
+    }
+    s
+}
+
+fn run_technique(t: Tables, mut s: SolverState, tid: u8) -> bool {
+    if tid == 0u8 { return step_naked_single(t, mut s) }
+    if tid == 1u8 { return step_hidden_single(t, mut s) }
+    if tid == 2u8 { return step_pointing(t, mut s) }
+    if tid == 3u8 { return step_box_line(t, mut s) }
+    if tid == 4u8 { return step_naked_pair(t, mut s) }
+    if tid == 5u8 { return step_hidden_pair(t, mut s) }
+    if tid == 6u8 { return step_naked_triple(t, mut s) }
+    if tid == 7u8 { return step_hidden_triple(t, mut s) }
+    if tid == 8u8 { return step_naked_quad(t, mut s) }
+    if tid == 9u8 { return step_hidden_quad(t, mut s) }
+    if tid == 10u8 { return step_chute_remote_pairs(t, mut s) }
+    if tid == 11u8 { return step_y_wing(t, mut s) }
+    if tid == 12u8 { return step_w_wing(t, mut s) }
+    if tid == 13u8 { return step_xyz_wing(t, mut s) }
+    if tid == 14u8 { return step_wxyz_wing(t, mut s) }
+    if tid == 15u8 { return step_als_xz(t, mut s) }
+    if tid == 16u8 { return step_fireworks(t, mut s) }
+    if tid == 17u8 { return step_twinned_xy_chains(t, mut s) }
+    if tid == 18u8 { return step_x_wing_family(t, mut s) }
+    if tid == 19u8 { return step_rectangle_elimination(t, mut s) }
+    if tid == 20u8 { return step_swordfish(t, mut s) }
+    if tid == 21u8 { return step_jellyfish(t, mut s) }
+    if tid == 22u8 { return step_simple_colouring(t, mut s) }
+    if tid == 23u8 { return step_xy_chains(t, mut s) }
+    if tid == 24u8 { return step_3d_medusa(t, mut s) }
+    if tid == 25u8 { return step_x_cycles_p1(t, mut s) }
+    if tid == 26u8 { return step_x_cycles_p2(t, mut s) }
+    if tid == 27u8 { return step_sk_loops(t, mut s) }
+    if tid == 28u8 { return step_grouped_x_cycles(t, mut s) }
+    if tid == 29u8 { return step_aic(t, mut s) }
+    if tid == 30u8 { return step_aic_groups(t, mut s) }
+    if tid == 31u8 { return step_aic_als(t, mut s) }
+    if tid == 32u8 { return step_aic_ur(t, mut s) }
+    if tid == 33u8 { return step_aic_exotic(t, mut s) }
+    if tid == 34u8 { return step_digit_forcing_chains(t, mut s) }
+    if tid == 35u8 { return step_nishio_forcing_chains(t, mut s) }
+    if tid == 36u8 { return step_cell_forcing_chains(t, mut s) }
+    if tid == 37u8 { return step_unit_forcing_chains(t, mut s) }
+    if tid == 38u8 { return step_exotic_als(t, mut s) }
+    if tid == 39u8 { return step_finned_x_wing(t, mut s) }
+    if tid == 40u8 { return step_finned_swordfish(t, mut s) }
+    if tid == 41u8 { return step_franken_swordfish(t, mut s) }
+    if tid == 42u8 { return step_pattern_overlay(t, mut s) }
+    if tid == 43u8 { return step_aligned_pair_exclusion(t, mut s) }
+    if tid == 44u8 { return step_exocet(t, mut s) }
+    if tid == 45u8 { return step_double_exocet(t, mut s) }
+    if tid == 46u8 { return step_sue_de_coq(t, mut s) }
+    if tid == 47u8 { return step_death_blossom(t, mut s) }
+    if tid == 48u8 { return step_bowmans_bingo(t, mut s) }
+    false
+}
+
+pub fn num_techniques() -> u64 {
+    49u64
+}
+
+// Difficulty-ordered execution schedule across all 49 SudokuWiki strategies (IDs 0..48).
+// Keeps stable numeric IDs while running Finned/Franken Fish in the Fish tier and
+// Exotic patterns before Forcing Chains / Bowman's Bingo.
+priv fn solve_order_table() -> [u8; 64] {
+    let ord = [0u8; 64]
+    // Basic (0..9)
+    ord[0u64] = 0u8
+    ord[1u64] = 1u8
+    ord[2u64] = 2u8
+    ord[3u64] = 3u8
+    ord[4u64] = 4u8
+    ord[5u64] = 5u8
+    ord[6u64] = 6u8
+    ord[7u64] = 7u8
+    ord[8u64] = 8u8
+    ord[9u64] = 9u8
+    // Bent Sets (10..17)
+    ord[10u64] = 10u8
+    ord[11u64] = 11u8
+    ord[12u64] = 12u8
+    ord[13u64] = 13u8
+    ord[14u64] = 14u8
+    ord[15u64] = 15u8
+    ord[16u64] = 16u8
+    ord[17u64] = 17u8
+    // Fish & Colouring
+    ord[18u64] = 18u8 // X-Wing Family
+    ord[19u64] = 39u8 // Finned X-Wing
+    ord[20u64] = 19u8 // Rectangle Elimination
+    ord[21u64] = 20u8 // Swordfish
+    ord[22u64] = 40u8 // Finned Swordfish
+    ord[23u64] = 41u8 // Franken Swordfish
+    ord[24u64] = 21u8 // Jellyfish
+    ord[25u64] = 22u8 // Simple Colouring
+    // Chains & Loops (23..28)
+    ord[26u64] = 23u8
+    ord[27u64] = 24u8
+    ord[28u64] = 25u8
+    ord[29u64] = 26u8
+    ord[30u64] = 27u8
+    ord[31u64] = 28u8
+    // AIC Family (29..33)
+    ord[32u64] = 29u8
+    ord[33u64] = 30u8
+    ord[34u64] = 31u8
+    ord[35u64] = 32u8
+    ord[36u64] = 33u8
+    // Exotic Patterns (before Forcing Chains)
+    ord[37u64] = 38u8 // Almost Locked Sets (Exotic)
+    ord[38u64] = 46u8 // Sue-de-Coq
+    ord[39u64] = 43u8 // Aligned Pair Exclusion
+    ord[40u64] = 47u8 // Death Blossom
+    ord[41u64] = 44u8 // Exocet
+    ord[42u64] = 45u8 // Double Exocet
+    ord[43u64] = 42u8 // Pattern Overlay
+    // Forcing Chains Subgroup (34..37)
+    ord[44u64] = 34u8
+    ord[45u64] = 35u8
+    ord[46u64] = 36u8
+    ord[47u64] = 37u8
+    // Deep Basic Lookahead
+    ord[48u64] = 48u8 // Bowman's Bingo
+    ord
+}
+
+@overflow(wrap)
+pub fn solve_human(t: Tables, puzzle: [u8; 81], capture_tech: u8) -> SolveReport {
+    let s = SolverState.from_grid(t, puzzle)
+    let used_mask: u64 = 0u64
+    let max_tech: u8 = 0u8
+    let max_rank: u64 = 0u64
+    let counts = [0u16; 64]
+    let captured = false
+    let snap_grid = [0u8; 81]
+    let snap_cands = [0u16; 128]
+    let snap_after = [0u16; 128]
+    let n_tech = num_techniques()
+    let ord = solve_order_table()
+
+    while s.unsolved > 0u8 && !s.contradiction {
+        if (s.singles_lo | s.singles_hi) != 0u64 {
+            if !captured && capture_tech == 0u8 {
+                snap_grid = s.grid
+                snap_cands = s.cands
+                let _ = step_naked_single(t, mut s)
+                snap_after = s.cands
+                captured = true
+            } else {
+                let _ = step_naked_single(t, mut s)
+            }
+            used_mask = used_mask | 1u64
+            counts[0u64] = counts[0u64] + 1u16
+            continue
+        }
+
+        let progressed = for oi in 1u64..n_tech {
+            let id = ord[oi & 63u64]
+            let id_u = id.to_u64() & 63u64
+            if !captured && id == capture_tech {
+                snap_grid = s.grid
+                snap_cands = s.cands
+                if run_technique(t, mut s, id) {
+                    snap_after = s.cands
+                    captured = true
+                    used_mask = used_mask | tech_bit(id)
+                    if oi > max_rank {
+                        max_rank = oi
+                        max_tech = id
+                    }
+                    counts[id_u] = counts[id_u] + 1u16
+                    break true
+                }
+            } else if run_technique(t, mut s, id) {
+                used_mask = used_mask | tech_bit(id)
+                if oi > max_rank {
+                    max_rank = oi
+                    max_tech = id
+                }
+                counts[id_u] = counts[id_u] + 1u16
+                break true
+            }
+        } else { false }
+        if !progressed { break }
+    }
+
+    SolveReport {
+        solved: s.unsolved == 0u8 && !s.contradiction
+        contradiction: s.contradiction
+        unsolved_left: s.unsolved
+        used_mask
+        max_tech
+        counts
+        captured
+        snapshot_grid: snap_grid
+        snapshot_cands: snap_cands
+        snapshot_after_cands: snap_after
+        final_grid: s.grid
+    }
+}

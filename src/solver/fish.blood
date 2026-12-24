@@ -1,0 +1,732 @@
+namespace sudoku
+
+// SudokuWiki Fish & Single-Digit Colouring Strategies (IDs 18..22 + Finned 39, 40):
+//   18: X-Wing Family (Classic, Skyscraper, 2-String Kite)
+//   39: Finned X-Wing (Finned/Sashimi X-Wing)
+//   19: Rectangle Elimination (Empty Rectangle)
+//   20: Swordfish (Classic)
+//   40: Finned Swordfish (Finned/Sashimi Swordfish)
+//   21: Jellyfish (Classic & Finned/Sashimi)
+//   22: Simple Colouring (Rule 2: Twice in a Unit, Rule 4: Two Colours Elsewhere)
+
+// ==================== Strategy 18: X-Wing Family ====================
+
+@overflow(wrap)
+@inline
+priv fn xw_classic_axis(t: Tables, mut s: SolverState, d: u64, by_rows: bool) -> bool {
+    let base_off = if by_rows { 0u64 } else { 9u64 }
+    let cross_off = if by_rows { 9u64 } else { 0u64 }
+    for u1 in 0u64..8u64 {
+        let m1 = s.unit_dig[((base_off + u1) * 9u64 + d) & 255u64]
+        if m1.popcount() != 2u16 { continue }
+        let p1 = m1.trailing_zeros().to_u64()
+        let p2 = (m1 & (m1 - 1u16)).trailing_zeros().to_u64()
+        for u2 in (u1 + 1u64)..9u64 {
+            let m2 = s.unit_dig[((base_off + u2) * 9u64 + d) & 255u64]
+            if m2 != m1 { continue }
+            let keep = (1u16 << u1.to_u16()) | (1u16 << u2.to_u16())
+            let changed = false
+            for k in 0u64..2u64 {
+                let p = if k == 0u64 { p1 } else { p2 }
+                let cm = s.unit_dig[((cross_off + p) * 9u64 + d) & 255u64] & (~keep) & 0x1ffu16
+                while cm != 0u16 {
+                    let q = cm.trailing_zeros().to_u64()
+                    cm = cm & (cm - 1u16)
+                    let cell = if by_rows { q * 9u64 + p } else { p * 9u64 + q }
+                    if elim_digit(t, mut s, cell, d) {
+                        changed = true
+                    }
+                }
+            }
+            if changed { return true }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+@inline
+priv fn xw_finned_axis(t: Tables, mut s: SolverState, d: u64, by_rows: bool) -> bool {
+    let base_off = if by_rows { 0u64 } else { 9u64 }
+    for u1 in 0u64..9u64 {
+        let m1 = s.unit_dig[((base_off + u1) * 9u64 + d) & 255u64]
+        if m1.popcount() != 2u16 { continue }
+        let p1 = m1.trailing_zeros().to_u64()
+        let p2 = (m1 & (m1 - 1u16)).trailing_zeros().to_u64()
+        for u2 in 0u64..9u64 {
+            if u2 == u1 { continue }
+            let m2 = s.unit_dig[((base_off + u2) * 9u64 + d) & 255u64]
+            if (m2 & m1) == 0u16 { continue }
+            let fins = m2 & (~m1)
+            if fins == 0u16 { continue }
+            let seg = t.line_seg[fins.to_u64() & 511u64]
+            if seg >= 3u8 { continue }
+            let seg_u = seg.to_u64()
+            let band_start = (u2 / 3u64) * 3u64
+            let changed = false
+            for k in 0u64..2u64 {
+                let target_p = if k == 0u64 { p1 } else { p2 }
+                if target_p / 3u64 == seg_u {
+                    for rr in band_start..(band_start + 3u64) {
+                        if rr != u1 && rr != u2 {
+                            let cell = if by_rows { rr * 9u64 + target_p } else { target_p * 9u64 + rr }
+                            if elim_digit(t, mut s, cell, d) {
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+            if changed { return true }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+@inline
+priv fn xw_skyscraper_axis(t: Tables, mut s: SolverState, d: u64, by_rows: bool) -> bool {
+    let base_off = if by_rows { 0u64 } else { 9u64 }
+    for u1 in 0u64..8u64 {
+        let m1 = s.unit_dig[((base_off + u1) * 9u64 + d) & 255u64]
+        if m1.popcount() != 2u16 { continue }
+        for u2 in (u1 + 1u64)..9u64 {
+            let m2 = s.unit_dig[((base_off + u2) * 9u64 + d) & 255u64]
+            if m2.popcount() != 2u16 { continue }
+            let shared = m1 & m2
+            if shared.popcount() != 1u16 { continue }
+            let p_a = (m1 ^ shared).trailing_zeros().to_u64()
+            let p_b = (m2 ^ shared).trailing_zeros().to_u64()
+            let cell_a = (if by_rows { u1 * 9u64 + p_a } else { p_a * 9u64 + u1 }) & 127u64
+            let cell_b = (if by_rows { u2 * 9u64 + p_b } else { p_b * 9u64 + u2 }) & 127u64
+            let plo = t.peer_lo[cell_a] & t.peer_lo[cell_b]
+            let phi = t.peer_hi[cell_a] & t.peer_hi[cell_b]
+            if elim_digit_in_bits(t, mut s, plo, phi, d) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn xw_kite(t: Tables, mut s: SolverState, d: u64) -> bool {
+    for r in 0u64..9u64 {
+        let rm = s.unit_dig[(r * 9u64 + d) & 255u64]
+        if rm.popcount() != 2u16 { continue }
+        let rc0 = rm.trailing_zeros().to_u64()
+        let rc1 = (rm & (rm - 1u16)).trailing_zeros().to_u64()
+        let ra = r * 9u64 + rc0
+        let rb = r * 9u64 + rc1
+
+        for c in 0u64..9u64 {
+            let cm = s.unit_dig[((9u64 + c) * 9u64 + d) & 255u64]
+            if cm.popcount() != 2u16 { continue }
+            let cr0 = cm.trailing_zeros().to_u64()
+            let cr1 = (cm & (cm - 1u16)).trailing_zeros().to_u64()
+            let ca = cr0 * 9u64 + c
+            let cb = cr1 * 9u64 + c
+
+            for ri in 0u64..2u64 {
+                let r_in = (if ri == 0u64 { ra } else { rb }) & 127u64
+                let r_out = (if ri == 0u64 { rb } else { ra }) & 127u64
+                for ci in 0u64..2u64 {
+                    let c_in = (if ci == 0u64 { ca } else { cb }) & 127u64
+                    let c_out = (if ci == 0u64 { cb } else { ca }) & 127u64
+                    if r_in == c_in || r_out == c_out || r_in == c_out || c_in == r_out { continue }
+                    if t.cell_box[r_in] != t.cell_box[c_in] { continue }
+                    let plo = t.peer_lo[r_out] & t.peer_lo[c_out]
+                    let phi = t.peer_hi[r_out] & t.peer_hi[c_out]
+                    if elim_digit_in_bits(t, mut s, plo, phi, d) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+fn step_x_wing_family(t: Tables, mut s: SolverState) -> bool {
+    for d in 0u64..9u64 {
+        if xw_classic_axis(t, mut s, d, true) { return true }
+        if xw_classic_axis(t, mut s, d, false) { return true }
+    }
+    for d in 0u64..9u64 {
+        if xw_skyscraper_axis(t, mut s, d, true) { return true }
+        if xw_skyscraper_axis(t, mut s, d, false) { return true }
+    }
+    for d in 0u64..9u64 {
+        if xw_kite(t, mut s, d) { return true }
+    }
+    false
+}
+
+// ==================== Strategy 39: Finned X-Wing ====================
+
+@overflow(wrap)
+fn step_finned_x_wing(t: Tables, mut s: SolverState) -> bool {
+    for d in 0u64..9u64 {
+        if xw_finned_axis(t, mut s, d, true) { return true }
+        if xw_finned_axis(t, mut s, d, false) { return true }
+    }
+    false
+}
+
+// ==================== Strategy 19: Rectangle Elimination ====================
+
+@overflow(wrap)
+@inline
+priv fn re_try_axis(t: Tables, mut s: SolverState, d: u64, unit_off: u64, excl_band: u64, other_band: u64, hinge_pos: u64, elim_fixed: u64, by_row: bool) -> bool {
+    for u_idx in 0u64..9u64 {
+        if u_idx / 3u64 == excl_band { continue }
+        let m = s.unit_dig[((unit_off + u_idx) * 9u64 + d) & 255u64]
+        if m.popcount() != 2u16 { continue }
+        let p1 = m.trailing_zeros().to_u64()
+        let p2 = (m & (m - 1u16)).trailing_zeros().to_u64()
+        let opp: u64 = 9u64
+        if p1 == hinge_pos && p2 / 3u64 != other_band {
+            opp = p2
+        } else if p2 == hinge_pos && p1 / 3u64 != other_band {
+            opp = p1
+        }
+        if opp < 9u64 {
+            let target = if by_row { elim_fixed * 9u64 + opp } else { opp * 9u64 + elim_fixed }
+            if elim_digit(t, mut s, target, d) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+fn step_rectangle_elimination(t: Tables, mut s: SolverState) -> bool {
+    for d in 0u64..9u64 {
+        for bx in 0u64..9u64 {
+            let bm = s.unit_dig[((18u64 + bx) * 9u64 + d) & 255u64]
+            if bm == 0u16 { continue }
+            let bm_u = bm.to_u64() & 511u64
+            if t.box_row_seg[bm_u] != 3u8 || t.box_col_seg[bm_u] != 3u8 { continue }
+
+            let band = bx / 3u64
+            let stack = bx % 3u64
+            let br = band * 3u64
+            let bc = stack * 3u64
+
+            for er in 0u64..3u64 {
+                let row_mask = 0x7u16 << (er * 3u64).to_u16()
+                let rem_c = bm & (~row_mask)
+                let ec = t.box_col_seg[rem_c.to_u64() & 511u64].to_u64()
+                if ec < 3u64 {
+                    let er_r = br + er
+                    let er_c = bc + ec
+                    if re_try_axis(t, mut s, d, 0u64, band, stack, er_c, er_r, true) {
+                        return true
+                    }
+                    if re_try_axis(t, mut s, d, 9u64, stack, band, er_r, er_c, false) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 20: Swordfish ====================
+
+@overflow(wrap)
+priv fn sf_classic_axis(t: Tables, mut s: SolverState, d: u64, by_rows: bool) -> bool {
+    let base_off = if by_rows { 0u64 } else { 9u64 }
+    let cover_off = if by_rows { 9u64 } else { 0u64 }
+    let lines = [0u8; 16]
+    let masks = [0u16; 16]
+    let cnt: u64 = 0u64
+
+    for l in 0u64..9u64 {
+        let m = s.unit_dig[((base_off + l) * 9u64 + d) & 255u64]
+        let pc = m.popcount()
+        if pc >= 2u16 && pc <= 3u16 {
+            let idx = cnt & 15u64
+            lines[idx] = l.to_u8()
+            masks[idx] = m
+            cnt = cnt + 1u64
+        }
+    }
+    if cnt < 3u64 { return false }
+
+    for i in 0u64..(cnt - 2u64) {
+        let mi = masks[i & 15u64]
+        for j in (i + 1u64)..(cnt - 1u64) {
+            let u12 = mi | masks[j & 15u64]
+            if u12.popcount() > 3u16 { continue }
+            for k in (j + 1u64)..cnt {
+                let cover = u12 | masks[k & 15u64]
+                if cover.popcount() == 3u16 {
+                    let l1 = lines[i & 15u64].to_u64()
+                    let l2 = lines[j & 15u64].to_u64()
+                    let l3 = lines[k & 15u64].to_u64()
+                    let keep = (1u16 << l1.to_u16()) | (1u16 << l2.to_u16()) | (1u16 << l3.to_u16())
+                    let changed = false
+                    let cm = cover
+                    while cm != 0u16 {
+                        let p = cm.trailing_zeros().to_u64()
+                        cm = cm & (cm - 1u16)
+                        let cov_m = s.unit_dig[((cover_off + p) * 9u64 + d) & 255u64]
+                        let targets = cov_m & (~keep)
+                        while targets != 0u16 {
+                            let l = targets.trailing_zeros().to_u64()
+                            targets = targets & (targets - 1u16)
+                            let cell = if by_rows { l * 9u64 + p } else { p * 9u64 + l }
+                            if elim_digit(t, mut s, cell, d) {
+                                changed = true
+                            }
+                        }
+                    }
+                    if changed { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+@inline
+priv fn sf_try_finned_cover(t: Tables, mut s: SolverState, d: u64, by_rows: bool, l1: u64, l2: u64, l3: u64, cover: u16, m3: u16) -> bool {
+    if (m3 & cover) == 0u16 { return false }
+    let fins = m3 & (~cover)
+    if fins == 0u16 { return false }
+    let seg = t.line_seg[fins.to_u64() & 511u64].to_u64()
+    if seg >= 3u64 { return false }
+
+    let seg_mask = 0x7u16 << (seg * 3u64).to_u16()
+    let hit_cov = cover & seg_mask
+    if hit_cov == 0u16 { return false }
+
+    let box_base = (l3 / 3u64) * 3u64
+    let changed = false
+    for dl in 0u64..3u64 {
+        let ll = box_base + dl
+        if ll == l1 || ll == l2 || ll == l3 { continue }
+        let hm = hit_cov
+        while hm != 0u16 {
+            let p = hm.trailing_zeros().to_u64()
+            hm = hm & (hm - 1u16)
+            let cell = if by_rows { ll * 9u64 + p } else { p * 9u64 + ll }
+            if elim_digit(t, mut s, cell, d) {
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+@overflow(wrap)
+priv fn sf_finned_axis(t: Tables, mut s: SolverState, d: u64, by_rows: bool) -> bool {
+    let base_off = if by_rows { 0u64 } else { 9u64 }
+    let clean_lines = [0u8; 16]
+    let clean_masks = [0u16; 16]
+    let n_clean: u64 = 0u64
+    let all_masks = [0u16; 16]
+
+    for l in 0u64..9u64 {
+        let m = s.unit_dig[((base_off + l) * 9u64 + d) & 255u64]
+        all_masks[l & 15u64] = m
+        let pc = m.popcount()
+        if pc >= 2u16 && pc <= 3u16 {
+            let idx = n_clean & 15u64
+            clean_lines[idx] = l.to_u8()
+            clean_masks[idx] = m
+            n_clean = n_clean + 1u64
+        }
+    }
+    if n_clean < 2u64 { return false }
+
+    for i in 0u64..(n_clean - 1u64) {
+        let l1 = clean_lines[i & 15u64].to_u64()
+        let m1 = clean_masks[i & 15u64]
+        for j in (i + 1u64)..n_clean {
+            let l2 = clean_lines[j & 15u64].to_u64()
+            let m2 = clean_masks[j & 15u64]
+            let u12 = m1 | m2
+            let upc = u12.popcount()
+            if upc > 3u16 { continue }
+
+            for l3 in 0u64..9u64 {
+                if l3 == l1 || l3 == l2 { continue }
+                let m3 = all_masks[l3 & 15u64]
+                if m3 == 0u16 { continue }
+
+                if upc == 3u16 {
+                    if sf_try_finned_cover(t, mut s, d, by_rows, l1, l2, l3, u12, m3) {
+                        return true
+                    }
+                } else {
+                    let rem = m3 & (~u12)
+                    while rem != 0u16 {
+                        let p3 = rem.trailing_zeros().to_u64()
+                        rem = rem & (rem - 1u16)
+                        let cover = u12 | (1u16 << p3.to_u16())
+                        if sf_try_finned_cover(t, mut s, d, by_rows, l1, l2, l3, cover, m3) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+fn step_swordfish(t: Tables, mut s: SolverState) -> bool {
+    for d in 0u64..9u64 {
+        if sf_classic_axis(t, mut s, d, true) { return true }
+        if sf_classic_axis(t, mut s, d, false) { return true }
+    }
+    false
+}
+
+// ==================== Strategy 40: Finned Swordfish ====================
+
+@overflow(wrap)
+fn step_finned_swordfish(t: Tables, mut s: SolverState) -> bool {
+    for d in 0u64..9u64 {
+        if sf_finned_axis(t, mut s, d, true) { return true }
+        if sf_finned_axis(t, mut s, d, false) { return true }
+    }
+    false
+}
+
+// ==================== Strategy 21: Jellyfish ====================
+
+@overflow(wrap)
+@inline
+priv fn jf_collect_lines(
+    s: SolverState,
+    base_off: u64,
+    d: u64,
+    mut lines: [u8; 16],
+    mut masks: [u16; 16]
+) -> u64 {
+    let n: u64 = 0u64
+    for ln in 0u64..9u64 {
+        let m = s.unit_dig[((base_off + ln) * 9u64 + d) & 255u64]
+        let pc = m.popcount()
+        if pc >= 2u16 && pc <= 4u16 {
+            lines[n & 15u64] = ln.to_u8()
+            masks[n & 15u64] = m
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+@overflow(wrap)
+@inline
+priv fn jf_elim_targets(
+    t: Tables,
+    mut s: SolverState,
+    by_rows: bool,
+    d: u64,
+    cover_mask: u16,
+    line_filter: u16
+) -> bool {
+    let cov_off = if by_rows { 9u64 } else { 0u64 }
+    let changed = false
+    let cm = cover_mask
+    while cm != 0u16 {
+        let cov = cm.trailing_zeros().to_u64()
+        cm = cm & (cm - 1u16)
+        let cov_m = s.unit_dig[((cov_off + cov) * 9u64 + d) & 255u64]
+        let targets = cov_m & line_filter
+        while targets != 0u16 {
+            let pos = targets.trailing_zeros().to_u64()
+            targets = targets & (targets - 1u16)
+            let cell = if by_rows { pos * 9u64 + cov } else { cov * 9u64 + pos }
+            if elim_digit(t, mut s, cell, d) {
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+@overflow(wrap)
+@inline
+priv fn jf_try_finned_cover(
+    t: Tables,
+    mut s: SolverState,
+    by_rows: bool,
+    d: u64,
+    l4: u64,
+    base_mask: u16,
+    cover: u16,
+    fins: u16
+) -> bool {
+    if fins == 0u16 { return false }
+    let seg = t.line_seg[fins.to_u64() & 511u64]
+    if seg >= 3u8 { return false }
+    let fin_box_line_start = (l4 / 3u64) * 3u64
+    let seg_mask = 0x7u16 << (seg.to_u16() * 3u16)
+    let hit_cover = cover & seg_mask
+    if hit_cover == 0u16 { return false }
+    let line_filter = (0x7u16 << fin_box_line_start.to_u16()) & (~base_mask)
+    jf_elim_targets(t, mut s, by_rows, d, hit_cover, line_filter)
+}
+
+@overflow(wrap)
+priv fn jf_classic_axis(t: Tables, mut s: SolverState, by_rows: bool) -> bool {
+    let base_off = if by_rows { 0u64 } else { 9u64 }
+    let lines = [0u8; 16]
+    let masks = [0u16; 16]
+    for d in 0u64..9u64 {
+        let n = jf_collect_lines(s, base_off, d, mut lines, mut masks)
+        if n < 4u64 { continue }
+
+        for i in 0u64..(n - 3u64) {
+            let m1 = masks[i & 15u64]
+            let l1 = lines[i & 15u64].to_u64()
+            for j in (i + 1u64)..(n - 2u64) {
+                let u2 = m1 | masks[j & 15u64]
+                if u2.popcount() > 4u16 { continue }
+                let l2 = lines[j & 15u64].to_u64()
+                for k in (j + 1u64)..(n - 1u64) {
+                    let u3 = u2 | masks[k & 15u64]
+                    if u3.popcount() > 4u16 { continue }
+                    let l3 = lines[k & 15u64].to_u64()
+                    for l in (k + 1u64)..n {
+                        let u4 = u3 | masks[l & 15u64]
+                        if u4.popcount() == 4u16 {
+                            let l4 = lines[l & 15u64].to_u64()
+                            let base_mask = (1u16 << l1.to_u16())
+                                          | (1u16 << l2.to_u16())
+                                          | (1u16 << l3.to_u16())
+                                          | (1u16 << l4.to_u16())
+                            if jf_elim_targets(t, mut s, by_rows, d, u4, ~base_mask) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn jf_finned_axis(t: Tables, mut s: SolverState, by_rows: bool) -> bool {
+    let base_off = if by_rows { 0u64 } else { 9u64 }
+    let lines = [0u8; 16]
+    let masks = [0u16; 16]
+    for d in 0u64..9u64 {
+        let n = jf_collect_lines(s, base_off, d, mut lines, mut masks)
+        if n < 3u64 { continue }
+
+        for i in 0u64..(n - 2u64) {
+            let m1 = masks[i & 15u64]
+            let l1 = lines[i & 15u64].to_u64()
+            for j in (i + 1u64)..(n - 1u64) {
+                let u2 = m1 | masks[j & 15u64]
+                if u2.popcount() > 4u16 { continue }
+                let l2 = lines[j & 15u64].to_u64()
+                for k in (j + 1u64)..n {
+                    let u3 = u2 | masks[k & 15u64]
+                    let pc3 = u3.popcount()
+                    if pc3 < 3u16 || pc3 > 4u16 { continue }
+                    let l3 = lines[k & 15u64].to_u64()
+
+                    for l4 in 0u64..9u64 {
+                        if l4 == l1 || l4 == l2 || l4 == l3 { continue }
+                        let m4 = s.unit_dig[((base_off + l4) * 9u64 + d) & 255u64]
+                        if m4 == 0u16 { continue }
+                        let base_mask = (1u16 << l1.to_u16())
+                                      | (1u16 << l2.to_u16())
+                                      | (1u16 << l3.to_u16())
+                                      | (1u16 << l4.to_u16())
+
+                        if pc3 == 4u16 {
+                            if (m4 & u3) != 0u16 {
+                                let fins = m4 & (~u3)
+                                if jf_try_finned_cover(t, mut s, by_rows, d, l4, base_mask, u3, fins) {
+                                    return true
+                                }
+                            }
+                        } else {
+                            let extra = m4 & (~u3)
+                            while extra != 0u16 {
+                                let c4 = extra.trailing_zeros().to_u64()
+                                extra = extra & (extra - 1u16)
+                                let cover = u3 | (1u16 << c4.to_u16())
+                                let fins = m4 & (~cover)
+                                if jf_try_finned_cover(t, mut s, by_rows, d, l4, base_mask, cover, fins) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn step_jellyfish(t: Tables, mut s: SolverState) -> bool {
+    if jf_classic_axis(t, mut s, true) { return true }
+    if jf_classic_axis(t, mut s, false) { return true }
+    if jf_finned_axis(t, mut s, true) { return true }
+    jf_finned_axis(t, mut s, false)
+}
+
+// ==================== Strategy 22: Simple Colouring ====================
+
+@overflow(wrap)
+@inline
+priv fn sc_color_info(t: Tables, c_lo: u64, c_hi: u64) -> (bool, u64, u64) {
+    let p_lo: u64 = 0u64
+    let p_hi: u64 = 0u64
+    for half in 0u64..2u64 {
+        let base = half * 64u64
+        let m = if half == 0u64 { c_lo } else { c_hi }
+        while m != 0u64 {
+            let a = (base + m.trailing_zeros()) & 127u64
+            m = m & (m - 1u64)
+            let al = t.peer_lo[a]
+            let ah = t.peer_hi[a]
+            if (al & c_lo) != 0u64 || (ah & c_hi) != 0u64 {
+                return (true, 0u64, 0u64)
+            }
+            p_lo = p_lo | al
+            p_hi = p_hi | ah
+        }
+    }
+    (false, p_lo, p_hi)
+}
+
+@overflow(wrap)
+fn step_simple_colouring(t: Tables, mut s: SolverState) -> bool {
+    for d in 0u64..9u64 {
+        let adj_lo = [0u64; 128]
+        let adj_hi = [0u64; 128]
+        let any_links = false
+
+        for u in 0u64..27u64 {
+            let pm = s.unit_dig[(u * 9u64 + d) & 255u64]
+            if pm.popcount() == 2u16 {
+                let p1 = pm.trailing_zeros().to_u64()
+                let pm2 = pm & (pm - 1u16)
+                let p2 = pm2.trailing_zeros().to_u64()
+                if p1 < 9u64 && p2 < 9u64 {
+                    let um = u & 31u64
+                    let c1 = t.units[um][p1].to_u64() & 127u64
+                    let c2 = t.units[um][p2].to_u64() & 127u64
+                    for end in 0u64..2u64 {
+                        let src = if end == 0u64 { c1 } else { c2 }
+                        let dst = if end == 0u64 { c2 } else { c1 }
+                        if dst < 64u64 {
+                            adj_lo[src] = adj_lo[src] | (1u64 << dst)
+                        } else {
+                            adj_hi[src] = adj_hi[src] | (1u64 << (dst - 64u64))
+                        }
+                    }
+                    any_links = true
+                }
+            }
+        }
+        if !any_links { continue }
+
+        let color = [0u8; 128]
+        let queue = [0u8; 128]
+
+        for r in 0u64..81u64 {
+            if (adj_lo[r] | adj_hi[r]) == 0u64 || color[r] != 0u8 {
+                continue
+            }
+
+            let qh: u64 = 0u64
+            let qt: u64 = 1u64
+            color[r] = 1u8
+            queue[0u64] = r.to_u8()
+
+            let c1_lo: u64 = 0u64
+            let c1_hi: u64 = 0u64
+            let c2_lo: u64 = 0u64
+            let c2_hi: u64 = 0u64
+            if r < 64u64 {
+                c1_lo = 1u64 << r
+            } else {
+                c1_hi = 1u64 << (r - 64u64)
+            }
+            let comp_size: u64 = 1u64
+
+            while qh < qt {
+                let cur = queue[qh & 127u64].to_u64() & 127u64
+                qh = qh + 1u64
+                let next_c: u8 = 3u8 - color[cur]
+
+                for half in 0u64..2u64 {
+                    let base = half * 64u64
+                    let adj_m = if half == 0u64 { adj_lo[cur] } else { adj_hi[cur] }
+                    while adj_m != 0u64 {
+                        let nb = (base + adj_m.trailing_zeros()) & 127u64
+                        adj_m = adj_m & (adj_m - 1u64)
+                        if color[nb] == 0u8 {
+                            color[nb] = next_c
+                            if nb < 64u64 {
+                                let bit = 1u64 << nb
+                                if next_c == 1u8 {
+                                    c1_lo = c1_lo | bit
+                                } else {
+                                    c2_lo = c2_lo | bit
+                                }
+                            } else {
+                                let bit = 1u64 << (nb - 64u64)
+                                if next_c == 1u8 {
+                                    c1_hi = c1_hi | bit
+                                } else {
+                                    c2_hi = c2_hi | bit
+                                }
+                            }
+                            queue[qt & 127u64] = nb.to_u8()
+                            qt = qt + 1u64
+                            comp_size = comp_size + 1u64
+                        }
+                    }
+                }
+            }
+
+            if comp_size < 3u64 { continue }
+
+            // Rule 2: Twice in a Unit
+            let (c1_bad, p1_lo, p1_hi) = sc_color_info(t, c1_lo, c1_hi)
+            if c1_bad {
+                if elim_digit_in_bits(t, mut s, c1_lo, c1_hi, d) {
+                    return true
+                }
+                continue
+            }
+            let (c2_bad, p2_lo, p2_hi) = sc_color_info(t, c2_lo, c2_hi)
+            if c2_bad {
+                if elim_digit_in_bits(t, mut s, c2_lo, c2_hi, d) {
+                    return true
+                }
+                continue
+            }
+
+            // Rule 4: Two Colours Elsewhere
+            let both_lo = p1_lo & p2_lo & (~(c1_lo | c2_lo))
+            let both_hi = p1_hi & p2_hi & (~(c1_hi | c2_hi))
+            if (both_lo | both_hi) != 0u64 {
+                if elim_digit_in_bits(t, mut s, both_lo, both_hi, d) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}

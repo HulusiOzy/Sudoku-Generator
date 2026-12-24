@@ -1,0 +1,470 @@
+namespace sudoku
+
+// SudokuWiki Basic Strategies (IDs 0..9):
+//   0: Naked Single
+//   1: Hidden Single
+//   2: Pointing Pairs / Triples  (Locked Candidates Type 1)
+//   3: Box/Line Reduction        (Locked Candidates Type 2)
+//   4: Naked Pair
+//   5: Hidden Pair
+//   6: Naked Triple
+//   7: Hidden Triple
+//   8: Naked Quad
+//   9: Hidden Quad
+
+// ==================== Strategy 0: Naked Single ====================
+
+@overflow(wrap)
+fn step_naked_single(t: Tables, mut s: SolverState) -> bool {
+    let cell: u64 = 81u64
+    if s.singles_lo != 0u64 {
+        cell = s.singles_lo.trailing_zeros()
+    } else if s.singles_hi != 0u64 {
+        cell = 64u64 + s.singles_hi.trailing_zeros()
+    } else {
+        return false
+    }
+    let m = s.cands[cell & 127u64]
+    if m == 0u16 {
+        clear_single_bit(mut s, cell)
+        return false
+    }
+    place_digit(t, mut s, cell, m.trailing_zeros().to_u64())
+    true
+}
+
+// ==================== Strategy 1: Hidden Single ====================
+
+@overflow(wrap)
+fn step_hidden_single(t: Tables, mut s: SolverState) -> bool {
+    for u in 0u64..27u64 {
+        let base = u * 9u64
+        for d in 0u64..9u64 {
+            let m = s.unit_dig[(base + d) & 255u64]
+            if m != 0u16 && (m & (m - 1u16)) == 0u16 {
+                let pos = m.trailing_zeros().to_u64()
+                if pos < 9u64 {
+                    let cell = t.units[u & 31u64][pos].to_u64()
+                    place_digit(t, mut s, cell, d)
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 2: Pointing Pairs / Triples ====================
+
+@overflow(wrap)
+fn step_pointing(t: Tables, mut s: SolverState) -> bool {
+    for bx in 0u64..9u64 {
+        let b_base = (18u64 + bx) * 9u64
+        let br = (bx / 3u64) * 3u64
+        let bc = (bx % 3u64) * 3u64
+        let box_cols_mask = 0x7u16 << bc.to_u16()
+        let box_rows_mask = 0x7u16 << br.to_u16()
+
+        for d in 0u64..9u64 {
+            let m = s.unit_dig[(b_base + d) & 255u64]
+            if m == 0u16 { continue }
+
+            let lr = t.box_row_seg[m.to_u64() & 511u64].to_u64()
+            if lr < 3u64 {
+                let r = br + lr
+                let row_m = s.unit_dig[(r * 9u64 + d) & 255u64]
+                let targets = row_m & (~box_cols_mask)
+                if targets != 0u16 {
+                    let tm = targets
+                    while tm != 0u16 {
+                        let c = tm.trailing_zeros().to_u64()
+                        tm = tm & (tm - 1u16)
+                        let _ = elim_digit(t, mut s, r * 9u64 + c, d)
+                    }
+                    return true
+                }
+            }
+
+            let lc = t.box_col_seg[m.to_u64() & 511u64].to_u64()
+            if lc < 3u64 {
+                let c = bc + lc
+                let col_m = s.unit_dig[((9u64 + c) * 9u64 + d) & 255u64]
+                let targets = col_m & (~box_rows_mask)
+                if targets != 0u16 {
+                    let tm = targets
+                    while tm != 0u16 {
+                        let r = tm.trailing_zeros().to_u64()
+                        tm = tm & (tm - 1u16)
+                        let _ = elim_digit(t, mut s, r * 9u64 + c, d)
+                    }
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 3: Box/Line Reduction ====================
+
+@overflow(wrap)
+fn step_box_line(t: Tables, mut s: SolverState) -> bool {
+    for r in 0u64..9u64 {
+        let r_base = r * 9u64
+        let lr = r % 3u64
+        let box_row_bits = 0x7u16 << (lr * 3u64).to_u16()
+        let b_row_off = (r / 3u64) * 3u64
+
+        for d in 0u64..9u64 {
+            let m = s.unit_dig[(r_base + d) & 255u64]
+            if m == 0u16 { continue }
+            let seg = t.line_seg[m.to_u64() & 511u64].to_u64()
+            if seg < 3u64 {
+                let bx = b_row_off + seg
+                let bm = s.unit_dig[((18u64 + bx) * 9u64 + d) & 255u64]
+                let targets = bm & (~box_row_bits)
+                if targets != 0u16 {
+                    let tm = targets
+                    while tm != 0u16 {
+                        let bp = tm.trailing_zeros().to_u64()
+                        tm = tm & (tm - 1u16)
+                        if bp < 9u64 {
+                            let cell = t.units[(18u64 + bx) & 31u64][bp].to_u64()
+                            let _ = elim_digit(t, mut s, cell, d)
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+    }
+
+    for c in 0u64..9u64 {
+        let c_base = (9u64 + c) * 9u64
+        let lc = c % 3u64
+        let box_col_bits = 0x049u16 << lc.to_u16()
+        let b_col_off = c / 3u64
+
+        for d in 0u64..9u64 {
+            let m = s.unit_dig[(c_base + d) & 255u64]
+            if m == 0u16 { continue }
+            let seg = t.line_seg[m.to_u64() & 511u64].to_u64()
+            if seg < 3u64 {
+                let bx = seg * 3u64 + b_col_off
+                let bm = s.unit_dig[((18u64 + bx) * 9u64 + d) & 255u64]
+                let targets = bm & (~box_col_bits)
+                if targets != 0u16 {
+                    let tm = targets
+                    while tm != 0u16 {
+                        let bp = tm.trailing_zeros().to_u64()
+                        tm = tm & (tm - 1u16)
+                        if bp < 9u64 {
+                            let cell = t.units[(18u64 + bx) & 31u64][bp].to_u64()
+                            let _ = elim_digit(t, mut s, cell, d)
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 4: Naked Pair ====================
+
+@overflow(wrap)
+fn step_naked_pair(t: Tables, mut s: SolverState) -> bool {
+    for u in 0u64..27u64 {
+        let um = u & 31u64
+        let cells = [0u8; 16]
+        let masks = [0u16; 16]
+        let n: u64 = 0u64
+        for k in 0u64..9u64 {
+            let c = t.units[um][k].to_u64() & 127u64
+            let m = s.cands[c]
+            if m.popcount() == 2u16 {
+                cells[n & 15u64] = c.to_u8()
+                masks[n & 15u64] = m
+                n = n + 1u64
+            }
+        }
+        if n < 2u64 { continue }
+
+        for i in 0u64..(n - 1u64) {
+            let mi = masks[i & 15u64]
+            let ci = cells[i & 15u64].to_u64()
+            for j in (i + 1u64)..n {
+                if masks[j & 15u64] != mi { continue }
+                let cj = cells[j & 15u64].to_u64()
+                let changed = false
+                for k in 0u64..9u64 {
+                    let c = t.units[um][k].to_u64() & 127u64
+                    if c != ci && c != cj && (s.cands[c] & mi) != 0u16 {
+                        let _ = elim_mask(t, mut s, c, mi)
+                        changed = true
+                    }
+                }
+                if changed { return true }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 5: Hidden Pair ====================
+
+@overflow(wrap)
+fn step_hidden_pair(t: Tables, mut s: SolverState) -> bool {
+    for u in 0u64..27u64 {
+        let um = u & 31u64
+        let base = u * 9u64
+        let digs = [0u8; 16]
+        let pos_m = [0u16; 16]
+        let n: u64 = 0u64
+        for d in 0u64..9u64 {
+            let pm = s.unit_dig[(base + d) & 255u64]
+            if pm.popcount() == 2u16 {
+                digs[n & 15u64] = d.to_u8()
+                pos_m[n & 15u64] = pm
+                n = n + 1u64
+            }
+        }
+        if n < 2u64 { continue }
+
+        for i in 0u64..(n - 1u64) {
+            let pm = pos_m[i & 15u64]
+            for j in (i + 1u64)..n {
+                if pos_m[j & 15u64] != pm { continue }
+                let keep = (1u16 << digs[i & 15u64].to_u16()) | (1u16 << digs[j & 15u64].to_u16())
+                let strip = ~keep
+                let changed = false
+                let m = pm
+                while m != 0u16 {
+                    let p = m.trailing_zeros().to_u64()
+                    m = m & (m - 1u16)
+                    if p < 9u64 {
+                        let cell = t.units[um][p].to_u64()
+                        if elim_mask(t, mut s, cell, strip) {
+                            changed = true
+                        }
+                    }
+                }
+                if changed { return true }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 6: Naked Triple ====================
+
+@overflow(wrap)
+fn step_naked_triple(t: Tables, mut s: SolverState) -> bool {
+    for u in 0u64..27u64 {
+        let um = u & 31u64
+        let cells = [0u8; 16]
+        let masks = [0u16; 16]
+        let n: u64 = 0u64
+        for k in 0u64..9u64 {
+            let c = t.units[um][k].to_u64() & 127u64
+            let m = s.cands[c]
+            let pc = m.popcount()
+            if pc >= 2u16 && pc <= 3u16 {
+                cells[n & 15u64] = c.to_u8()
+                masks[n & 15u64] = m
+                n = n + 1u64
+            }
+        }
+        if n < 3u64 { continue }
+
+        for i in 0u64..(n - 2u64) {
+            let m1 = masks[i & 15u64]
+            let c1 = cells[i & 15u64].to_u64()
+            for j in (i + 1u64)..(n - 1u64) {
+                let u12 = m1 | masks[j & 15u64]
+                if u12.popcount() > 3u16 { continue }
+                let c2 = cells[j & 15u64].to_u64()
+                for k in (j + 1u64)..n {
+                    let tri = u12 | masks[k & 15u64]
+                    if tri.popcount() != 3u16 { continue }
+                    let c3 = cells[k & 15u64].to_u64()
+                    let changed = false
+                    for x in 0u64..9u64 {
+                        let cx = t.units[um][x].to_u64() & 127u64
+                        if cx != c1 && cx != c2 && cx != c3 && (s.cands[cx] & tri) != 0u16 {
+                            let _ = elim_mask(t, mut s, cx, tri)
+                            changed = true
+                        }
+                    }
+                    if changed { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 7: Hidden Triple ====================
+
+@overflow(wrap)
+fn step_hidden_triple(t: Tables, mut s: SolverState) -> bool {
+    for u in 0u64..27u64 {
+        let um = u & 31u64
+        let base = u * 9u64
+        let digs = [0u8; 16]
+        let pos_m = [0u16; 16]
+        let n: u64 = 0u64
+        for d in 0u64..9u64 {
+            let pm = s.unit_dig[(base + d) & 255u64]
+            let pc = pm.popcount()
+            if pc >= 2u16 && pc <= 3u16 {
+                digs[n & 15u64] = d.to_u8()
+                pos_m[n & 15u64] = pm
+                n = n + 1u64
+            }
+        }
+        if n < 3u64 { continue }
+
+        for i in 0u64..(n - 2u64) {
+            let pm1 = pos_m[i & 15u64]
+            for j in (i + 1u64)..(n - 1u64) {
+                let u12 = pm1 | pos_m[j & 15u64]
+                if u12.popcount() > 3u16 { continue }
+                for k in (j + 1u64)..n {
+                    let cell_bits = u12 | pos_m[k & 15u64]
+                    if cell_bits.popcount() != 3u16 { continue }
+                    let keep = (1u16 << digs[i & 15u64].to_u16())
+                             | (1u16 << digs[j & 15u64].to_u16())
+                             | (1u16 << digs[k & 15u64].to_u16())
+                    let strip = ~keep
+                    let changed = false
+                    let m = cell_bits
+                    while m != 0u16 {
+                        let p = m.trailing_zeros().to_u64()
+                        m = m & (m - 1u16)
+                        if p < 9u64 {
+                            let cell = t.units[um][p].to_u64()
+                            if elim_mask(t, mut s, cell, strip) {
+                                changed = true
+                            }
+                        }
+                    }
+                    if changed { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 8: Naked Quad ====================
+
+@overflow(wrap)
+fn step_naked_quad(t: Tables, mut s: SolverState) -> bool {
+    for u in 0u64..27u64 {
+        let um = u & 31u64
+        let cells = [0u8; 16]
+        let masks = [0u16; 16]
+        let n: u64 = 0u64
+        for k in 0u64..9u64 {
+            let c = t.units[um][k].to_u64() & 127u64
+            let m = s.cands[c]
+            let pc = m.popcount()
+            if pc >= 2u16 && pc <= 4u16 {
+                cells[n & 15u64] = c.to_u8()
+                masks[n & 15u64] = m
+                n = n + 1u64
+            }
+        }
+        if n < 4u64 { continue }
+
+        for i in 0u64..(n - 3u64) {
+            let m1 = masks[i & 15u64]
+            let c1 = cells[i & 15u64].to_u64()
+            for j in (i + 1u64)..(n - 2u64) {
+                let u12 = m1 | masks[j & 15u64]
+                if u12.popcount() > 4u16 { continue }
+                let c2 = cells[j & 15u64].to_u64()
+                for k in (j + 1u64)..(n - 1u64) {
+                    let u123 = u12 | masks[k & 15u64]
+                    if u123.popcount() > 4u16 { continue }
+                    let c3 = cells[k & 15u64].to_u64()
+                    for l in (k + 1u64)..n {
+                        let quad = u123 | masks[l & 15u64]
+                        if quad.popcount() != 4u16 { continue }
+                        let c4 = cells[l & 15u64].to_u64()
+                        let changed = false
+                        for x in 0u64..9u64 {
+                            let cx = t.units[um][x].to_u64() & 127u64
+                            if cx != c1 && cx != c2 && cx != c3 && cx != c4 && (s.cands[cx] & quad) != 0u16 {
+                                let _ = elim_mask(t, mut s, cx, quad)
+                                changed = true
+                            }
+                        }
+                        if changed { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 9: Hidden Quad ====================
+
+@overflow(wrap)
+fn step_hidden_quad(t: Tables, mut s: SolverState) -> bool {
+    for u in 0u64..27u64 {
+        let um = u & 31u64
+        let base = u * 9u64
+        let digs = [0u8; 16]
+        let pos_m = [0u16; 16]
+        let n: u64 = 0u64
+        for d in 0u64..9u64 {
+            let pm = s.unit_dig[(base + d) & 255u64]
+            let pc = pm.popcount()
+            if pc >= 2u16 && pc <= 4u16 {
+                digs[n & 15u64] = d.to_u8()
+                pos_m[n & 15u64] = pm
+                n = n + 1u64
+            }
+        }
+        if n < 4u64 { continue }
+
+        for i in 0u64..(n - 3u64) {
+            let pm1 = pos_m[i & 15u64]
+            for j in (i + 1u64)..(n - 2u64) {
+                let u12 = pm1 | pos_m[j & 15u64]
+                if u12.popcount() > 4u16 { continue }
+                for k in (j + 1u64)..(n - 1u64) {
+                    let u123 = u12 | pos_m[k & 15u64]
+                    if u123.popcount() > 4u16 { continue }
+                    for l in (k + 1u64)..n {
+                        let cell_bits = u123 | pos_m[l & 15u64]
+                        if cell_bits.popcount() != 4u16 { continue }
+                        let keep = (1u16 << digs[i & 15u64].to_u16())
+                                 | (1u16 << digs[j & 15u64].to_u16())
+                                 | (1u16 << digs[k & 15u64].to_u16())
+                                 | (1u16 << digs[l & 15u64].to_u16())
+                        let strip = ~keep
+                        let changed = false
+                        let m = cell_bits
+                        while m != 0u16 {
+                            let p = m.trailing_zeros().to_u64()
+                            m = m & (m - 1u16)
+                            if p < 9u64 {
+                                let cell = t.units[um][p].to_u64()
+                                if elim_mask(t, mut s, cell, strip) {
+                                    changed = true
+                                }
+                            }
+                        }
+                        if changed { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}

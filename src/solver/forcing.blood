@@ -1,0 +1,300 @@
+namespace sudoku
+
+// SudokuWiki Forcing Chains Subgroup (IDs 34..37):
+//   34: Digit Forcing Chains  (single-candidate ON vs OFF agreement)
+//   35: Nishio Forcing Chains (single-candidate contradiction forcing)
+//   36: Cell Forcing Chains   (all candidates of a cell agree)
+//   37: Unit Forcing Chains   (all positions of a digit in a unit agree)
+
+// Returns the 9-bit mask of surviving digits in `cell` (placed singleton bit or `cands`).
+@overflow(wrap)
+@inline
+priv fn fc_alive_mask(s: SolverState, cell: u64) -> u16 {
+    if cell < 81u64 {
+        let g = s.grid[cell]
+        if g != 0u8 {
+            return 1u16 << (g.to_u16() - 1u16)
+        }
+    }
+    s.cands[cell & 127u64]
+}
+
+// Shared singles-only propagator (Naked + Hidden Singles) for Forcing Chains (IDs 34..37).
+priv fn fc_propagate_singles(t: Tables, mut s: SolverState) {
+    while s.unsolved > 0u8 && !s.contradiction {
+        while (s.singles_lo | s.singles_hi) != 0u64 && !s.contradiction {
+            let _ = step_naked_single(t, mut s)
+        }
+        if s.unsolved == 0u8 || s.contradiction { break }
+        if !step_hidden_single(t, mut s) { break }
+    }
+}
+
+// Detects a unit-zero contradiction in any complete unit (unplaced digit with 0 candidate positions).
+@overflow(wrap)
+priv fn nfc_unit_contradiction(t: Tables, s: SolverState) -> bool {
+    let placed_units = [0u16; 32]
+    let incomplete = [0u8; 32]
+    for i in 0u64..81u64 {
+        let im = i & 127u64
+        let r = t.cell_row[im].to_u64() & 31u64
+        let c = (9u64 + t.cell_col[im].to_u64()) & 31u64
+        let bx = (18u64 + t.cell_box[im].to_u64()) & 31u64
+        let v = s.grid[i]
+        if v >= 1u8 && v <= 9u8 {
+            let bit = 1u16 << (v - 1u8).to_u16()
+            placed_units[r] = placed_units[r] | bit
+            placed_units[c] = placed_units[c] | bit
+            placed_units[bx] = placed_units[bx] | bit
+        } else if s.cands[im] == 0u16 {
+            incomplete[r] = 1u8
+            incomplete[c] = 1u8
+            incomplete[bx] = 1u8
+        }
+    }
+    for u in 0u64..27u64 {
+        let um = u & 31u64
+        if incomplete[um] != 0u8 { continue }
+        let pm = placed_units[um]
+        if pm == 0x1ffu16 { continue }
+        let base = u * 9u64
+        for dig in 0u64..9u64 {
+            if (pm & (1u16 << dig.to_u16())) == 0u16 && s.unit_dig[(base + dig) & 255u64] == 0u16 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 34: Digit Forcing Chains ====================
+
+@overflow(wrap)
+fn step_digit_forcing_chains(t: Tables, mut s: SolverState) -> bool {
+    for pass in 0u64..2u64 {
+        for c in 0u64..81u64 {
+            let cm = s.cands[c]
+            let pc = cm.popcount()
+            if pass == 0u64 {
+                if pc != 2u16 { continue }
+            } else {
+                if pc < 3u16 { continue }
+            }
+
+            let dm = cm
+            while dm != 0u16 {
+                let d = dm.trailing_zeros().to_u64()
+                dm = dm & (dm - 1u16)
+
+                let s_on = s.clone()
+                place_digit(t, mut s_on, c, d)
+                fc_propagate_singles(t, mut s_on)
+                if s_on.contradiction || nfc_unit_contradiction(t, s_on) { continue }
+
+                let s_off = s.clone()
+                let _ = elim_digit(t, mut s_off, c, d)
+                fc_propagate_singles(t, mut s_off)
+                if s_off.contradiction || nfc_unit_contradiction(t, s_off) { continue }
+
+                let changed = false
+                for i in 0u64..81u64 {
+                    let m = s.cands[i]
+                    if m == 0u16 { continue }
+                    let union_m = fc_alive_mask(s_on, i) | fc_alive_mask(s_off, i)
+                    let elim = m & (~union_m)
+                    if elim != 0u16 {
+                        if elim_mask(t, mut s, i, elim) {
+                            changed = true
+                        }
+                    }
+                }
+                if changed { return true }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 35: Nishio Forcing Chains ====================
+
+@overflow(wrap)
+fn step_nishio_forcing_chains(t: Tables, mut s: SolverState) -> bool {
+    if s.contradiction { return false }
+    for pass in 0u64..2u64 {
+        for c in 0u64..81u64 {
+            let cm = c & 127u64
+            let m = s.cands[cm]
+            let pc = m.popcount()
+            if pass == 0u64 {
+                if pc != 2u16 { continue }
+            } else {
+                if pc < 3u16 { continue }
+            }
+            let rem = m
+            while rem != 0u16 {
+                let d = rem.trailing_zeros().to_u64()
+                rem = rem & (rem - 1u16)
+                let sb = s.clone()
+                place_digit(t, mut sb, cm, d)
+                fc_propagate_singles(t, mut sb)
+                if sb.contradiction || nfc_unit_contradiction(t, sb) {
+                    if elim_digit(t, mut s, cm, d) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 36: Cell Forcing Chains ====================
+
+@overflow(wrap)
+@inline
+priv fn cfc_all_survived(s: SolverState, union_alive: [u16; 128]) -> bool {
+    for i in 0u64..81u64 {
+        let im = i & 127u64
+        let m = s.cands[im]
+        if m != 0u16 && (union_alive[im] & m) != m {
+            break false
+        }
+    } else { true }
+}
+
+@overflow(wrap)
+fn step_cell_forcing_chains(t: Tables, mut s: SolverState) -> bool {
+    for pass in 0u64..3u64 {
+        for c in 0u64..81u64 {
+            let cm = c & 127u64
+            let cand_mask = s.cands[cm]
+            let pc = cand_mask.popcount()
+            if pass == 0u64 {
+                if pc != 2u16 { continue }
+            } else if pass == 1u64 {
+                if pc != 3u16 { continue }
+            } else {
+                if pc < 4u16 { continue }
+            }
+
+            let union_alive = [0u16; 128]
+            let valid_branches: u64 = 0u64
+            let rem = cand_mask
+            let pruned = false
+
+            while rem != 0u16 {
+                let d = rem.trailing_zeros().to_u64()
+                rem = rem & (rem - 1u16)
+
+                let sb = s.clone()
+                place_digit(t, mut sb, cm, d)
+                fc_propagate_singles(t, mut sb)
+
+                if !sb.contradiction && !nfc_unit_contradiction(t, sb) {
+                    valid_branches = valid_branches + 1u64
+                    for i in 0u64..81u64 {
+                        let im = i & 127u64
+                        union_alive[im] = union_alive[im] | fc_alive_mask(sb, im)
+                    }
+                    if rem != 0u16 && valid_branches >= 2u64 && cfc_all_survived(s, union_alive) {
+                        pruned = true
+                        break
+                    }
+                }
+            }
+
+            if pruned { continue }
+            if valid_branches == 0u64 { return false }
+
+            let changed = false
+            for i in 0u64..81u64 {
+                let im = i & 127u64
+                let m = s.cands[im]
+                if m != 0u16 {
+                    let elim = m & (~union_alive[im])
+                    if elim != 0u16 {
+                        if elim_mask(t, mut s, im, elim) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if changed { return true }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 37: Unit Forcing Chains ====================
+
+@overflow(wrap)
+priv fn ufc_try_unit_digit(t: Tables, mut s: SolverState, u: u64, d: u64, pm: u16) -> bool {
+    let um = u & 31u64
+    let union_alive = [0u16; 128]
+    let valid_branches: u64 = 0u64
+    let rem = pm
+    while rem != 0u16 {
+        let pos = rem.trailing_zeros().to_u64()
+        rem = rem & (rem - 1u16)
+        if pos >= 9u64 { continue }
+        let cell = t.units[um][pos].to_u64() & 127u64
+        let sb = s.clone()
+        place_digit(t, mut sb, cell, d)
+        fc_propagate_singles(t, mut sb)
+        if !sb.contradiction && !nfc_unit_contradiction(t, sb) {
+            valid_branches = valid_branches + 1u64
+            for i in 0u64..81u64 {
+                let im = i & 127u64
+                union_alive[im] = union_alive[im] | fc_alive_mask(sb, im)
+            }
+            let still_possible = for i in 0u64..81u64 {
+                let im = i & 127u64
+                if (s.cands[im] & (~union_alive[im])) != 0u16 {
+                    break true
+                }
+            } else { false }
+            if !still_possible {
+                return false
+            }
+        }
+    }
+    if valid_branches == 0u64 { return false }
+    let changed = false
+    for i in 0u64..81u64 {
+        let im = i & 127u64
+        let m = s.cands[im]
+        if m != 0u16 {
+            let elim = m & (~union_alive[im])
+            if elim != 0u16 {
+                if elim_mask(t, mut s, im, elim) {
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+@overflow(wrap)
+fn step_unit_forcing_chains(t: Tables, mut s: SolverState) -> bool {
+    for pass in 0u64..3u64 {
+        for u in 0u64..27u64 {
+            let base = u * 9u64
+            for d in 0u64..9u64 {
+                let pm = s.unit_dig[(base + d) & 255u64]
+                let pc = pm.popcount()
+                if pass == 0u64 {
+                    if pc != 2u16 { continue }
+                } else if pass == 1u64 {
+                    if pc != 3u16 { continue }
+                } else {
+                    if pc < 4u16 { continue }
+                }
+                if ufc_try_unit_digit(t, mut s, u, d, pm) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}

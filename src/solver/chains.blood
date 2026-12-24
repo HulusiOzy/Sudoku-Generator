@@ -1,0 +1,1240 @@
+namespace sudoku
+
+// SudokuWiki Chains, 3D Medusa, X-Cycles & SK Loops (IDs 23..28):
+//   23: XY-Chains
+//   24: 3D Medusa (All 6 rules)
+//   25: X-Cycles (Part 1 — Continuous Nice Loops)
+//   26: X-Cycles (Part 2 — Discontinuous Nice Loops, Rules 2 & 3)
+//   27: SK Loops (16-cell Domino Loops across 4 boxes)
+//   28: Grouped X-Cycles (Continuous & Discontinuous with Box-Line Group Nodes)
+
+// ==================== Strategy 23: XY-Chains ====================
+
+@inline
+priv fn xyc_dig_at(d0: u8, d1: u8, side: u64) -> u64 {
+    if side == 0u64 { d0.to_u64() } else { d1.to_u64() }
+}
+
+@overflow(wrap)
+fn step_xy_chains(t: Tables, mut s: SolverState) -> bool {
+    let bi_cell = [0u8; 128]
+    let bi_d0 = [0u8; 128]
+    let bi_d1 = [0u8; 128]
+    let cell_to_bi = [0u8; 128]
+    let dig_lo = [0u64; 16]
+    let dig_hi = [0u64; 16]
+    let n_bi: u64 = 0u64
+
+    for cell in 0u64..81u64 {
+        let m = s.cands[cell]
+        if m.popcount() == 2u16 {
+            let d0 = m.trailing_zeros().to_u64()
+            let d1 = (m & (m - 1u16)).trailing_zeros().to_u64()
+            let idx = n_bi & 127u64
+            bi_cell[idx] = cell.to_u8()
+            bi_d0[idx] = d0.to_u8()
+            bi_d1[idx] = d1.to_u8()
+            cell_to_bi[cell] = idx.to_u8()
+            if cell < 64u64 {
+                let cbit = 1u64 << cell
+                dig_lo[d0 & 15u64] = dig_lo[d0 & 15u64] | cbit
+                dig_lo[d1 & 15u64] = dig_lo[d1 & 15u64] | cbit
+            } else {
+                let cbit = 1u64 << (cell - 64u64)
+                dig_hi[d0 & 15u64] = dig_hi[d0 & 15u64] | cbit
+                dig_hi[d1 & 15u64] = dig_hi[d1 & 15u64] | cbit
+            }
+            n_bi = n_bi + 1u64
+        }
+    }
+    if n_bi < 2u64 { return false }
+
+    let vis_stamp = [0u16; 256]
+    let queue = [0u8; 256]
+    let stamp: u16 = 0u16
+
+    for si in 0u64..n_bi {
+        let sim = si & 127u64
+        let start_cell = bi_cell[sim].to_u64() & 127u64
+        let sd0 = bi_d0[sim]
+        let sd1 = bi_d1[sim]
+
+        for side in 0u64..2u64 {
+            let x = xyc_dig_at(sd0, sd1, side)
+            let y_side = 1u64 - side
+            let y = xyc_dig_at(sd0, sd1, y_side)
+
+            stamp = stamp + 1u16
+            let init_st = ((sim << 1u64) | y_side) & 255u64
+            vis_stamp[init_st] = stamp
+            queue[0u64] = init_st.to_u8()
+            let qh: u64 = 0u64
+            let qt: u64 = 1u64
+
+            while qh < qt {
+                let st = queue[qh & 255u64].to_u64()
+                qh = qh + 1u64
+                let u_idx = (st >> 1u64) & 127u64
+                let u_side = st & 1u64
+                let u_cell = bi_cell[u_idx].to_u64() & 127u64
+                let u_dig = xyc_dig_at(bi_d0[u_idx], bi_d1[u_idx], u_side) & 15u64
+
+                let nbr_lo = t.peer_lo[u_cell] & dig_lo[u_dig]
+                let nbr_hi = t.peer_hi[u_cell] & dig_hi[u_dig]
+
+                for half in 0u64..2u64 {
+                    let bits = if half == 0u64 { nbr_lo } else { nbr_hi }
+                    let base = if half == 0u64 { 0u64 } else { 64u64 }
+                    while bits != 0u64 {
+                        let v_cell = (base + bits.trailing_zeros()) & 127u64
+                        bits = bits & (bits - 1u64)
+                        let v_idx = cell_to_bi[v_cell].to_u64() & 127u64
+                        let vd0 = bi_d0[v_idx]
+                        let vd1 = bi_d1[v_idx]
+                        let v_other_side = if vd0.to_u64() == u_dig { 1u64 } else { 0u64 }
+                        let nst = ((v_idx << 1u64) | v_other_side) & 255u64
+
+                        if vis_stamp[nst] != stamp {
+                            vis_stamp[nst] = stamp
+                            queue[qt & 255u64] = nst.to_u8()
+                            qt = qt + 1u64
+
+                            let v_forced_dig = xyc_dig_at(vd0, vd1, v_other_side)
+                            if v_forced_dig == x {
+                                if v_cell == start_cell {
+                                    if elim_digit(t, mut s, start_cell, y) {
+                                        return true
+                                    }
+                                } else {
+                                    if elim_digit_in_bits(
+                                        t,
+                                        mut s,
+                                        t.peer_lo[start_cell] & t.peer_lo[v_cell],
+                                        t.peer_hi[start_cell] & t.peer_hi[v_cell],
+                                        x
+                                    ) {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 24: 3D Medusa ====================
+
+@overflow(wrap)
+priv fn med_elim_color(
+    t: Tables,
+    mut s: SolverState,
+    color: [u8; 1024],
+    comp_nodes: [u16; 1024],
+    comp_len: u64,
+    target_c: u8
+) -> bool {
+    let changed = false
+    for i in 0u64..comp_len {
+        let node = comp_nodes[i & 1023u64].to_u64() & 1023u64
+        if color[node] == target_c {
+            let c = (node / 9u64) & 127u64
+            let d = node % 9u64
+            if elim_digit(t, mut s, c, d) {
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+@overflow(wrap)
+@inline
+priv fn med_has_twice_in_cell(cell_cands: [u16; 128]) -> bool {
+    for c in 0u64..81u64 {
+        if cell_cands[c].popcount() >= 2u16 {
+            break true
+        }
+    } else { false }
+}
+
+@overflow(wrap)
+@inline
+priv fn med_has_twice_in_unit(
+    t: Tables,
+    color: [u8; 1024],
+    comp_nodes: [u16; 1024],
+    comp_len: u64,
+    target_c: u8,
+    dig_lo: [u64; 16],
+    dig_hi: [u64; 16]
+) -> bool {
+    for i in 0u64..comp_len {
+        let node = comp_nodes[i & 1023u64].to_u64() & 1023u64
+        if color[node] == target_c {
+            let c = (node / 9u64) & 127u64
+            let d = (node % 9u64) & 15u64
+            if (t.peer_lo[c] & dig_lo[d]) != 0u64 || (t.peer_hi[c] & dig_hi[d]) != 0u64 {
+                break true
+            }
+        }
+    } else { false }
+}
+
+@overflow(wrap)
+@inline
+priv fn med_cell_emptied_by(t: Tables, c: u64, m: u16, dig_lo: [u64; 16], dig_hi: [u64; 16]) -> bool {
+    let ci = c & 127u64
+    let plo = t.peer_lo[ci]
+    let phi = t.peer_hi[ci]
+    let mm = m
+    while mm != 0u16 {
+        let d = mm.trailing_zeros().to_u64() & 15u64
+        mm = mm & (mm - 1u16)
+        if (plo & dig_lo[d]) == 0u64 && (phi & dig_hi[d]) == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+@inline
+priv fn med_empties_any_cell(
+    t: Tables,
+    s: SolverState,
+    cell_cands: [u16; 128],
+    dig_lo: [u64; 16],
+    dig_hi: [u64; 16]
+) -> bool {
+    for c in 0u64..81u64 {
+        let m = s.cands[c]
+        if m != 0u16 && cell_cands[c] == 0u16 {
+            if med_cell_emptied_by(t, c, m, dig_lo, dig_hi) {
+                break true
+            }
+        }
+    } else { false }
+}
+
+@overflow(wrap)
+@inline
+priv fn med_peers_union(t: Tables, mask_lo: u64, mask_hi: u64) -> (u64, u64) {
+    let plo: u64 = 0u64
+    let phi: u64 = 0u64
+    let m_lo = mask_lo
+    while m_lo != 0u64 {
+        let c = m_lo.trailing_zeros() & 127u64
+        m_lo = m_lo & (m_lo - 1u64)
+        plo = plo | t.peer_lo[c]
+        phi = phi | t.peer_hi[c]
+    }
+    let m_hi = mask_hi
+    while m_hi != 0u64 {
+        let c = (64u64 + m_hi.trailing_zeros()) & 127u64
+        m_hi = m_hi & (m_hi - 1u64)
+        plo = plo | t.peer_lo[c]
+        phi = phi | t.peer_hi[c]
+    }
+    (plo, phi)
+}
+
+@overflow(wrap)
+fn step_3d_medusa(t: Tables, mut s: SolverState) -> bool {
+    let color = [0u8; 1024]
+    let comp_nodes = [0u16; 1024]
+
+    for root_c in 0u64..81u64 {
+        let cm = s.cands[root_c]
+        if cm == 0u16 { continue }
+        let mm = cm
+        while mm != 0u16 {
+            let root_d = mm.trailing_zeros().to_u64()
+            mm = mm & (mm - 1u16)
+            let root = (root_c * 9u64 + root_d) & 1023u64
+            if color[root] != 0u8 { continue }
+
+            color[root] = 1u8
+            comp_nodes[0u64] = root.to_u16()
+            let comp_len: u64 = 1u64
+            let qh: u64 = 0u64
+
+            while qh < comp_len {
+                let node = comp_nodes[qh & 1023u64].to_u64() & 1023u64
+                qh = qh + 1u64
+                let next_c = 3u8 - color[node]
+                let nc = (node / 9u64) & 127u64
+                let nd = node % 9u64
+
+                // 1. Bi-value cell strong link
+                let cell_m = s.cands[nc]
+                if cell_m.popcount() == 2u16 {
+                    let d2 = (cell_m & (~(1u16 << nd.to_u16()))).trailing_zeros().to_u64()
+                    let nb = (nc * 9u64 + d2) & 1023u64
+                    if color[nb] == 0u8 {
+                        color[nb] = next_c
+                        comp_nodes[comp_len & 1023u64] = nb.to_u16()
+                        comp_len = comp_len + 1u64
+                    }
+                }
+
+                // 2. Bi-location (conjugate pair) strong links in row, col, box
+                let r = t.cell_row[nc].to_u64()
+                let col = t.cell_col[nc].to_u64()
+                let bx = t.cell_box[nc].to_u64()
+                let bp = t.cell_boxpos[nc].to_u64()
+                let us = [r, 9u64 + col, 18u64 + bx, 0u64]
+                let ps = [col, r, bp, 0u64]
+                for k in 0u64..3u64 {
+                    let u = us[k & 3u64]
+                    let my_p = ps[k & 3u64]
+                    let um = s.unit_dig[(u * 9u64 + nd) & 255u64]
+                    if um.popcount() == 2u16 {
+                        let pos2 = (um & (~(1u16 << my_p.to_u16()))).trailing_zeros().to_u64()
+                        if pos2 < 9u64 {
+                            let c2 = t.units[u & 31u64][pos2].to_u64()
+                            let nb = (c2 * 9u64 + nd) & 1023u64
+                            if color[nb] == 0u8 {
+                                color[nb] = next_c
+                                comp_nodes[comp_len & 1023u64] = nb.to_u16()
+                                comp_len = comp_len + 1u64
+                            }
+                        }
+                    }
+                }
+            }
+
+            if comp_len < 3u64 { continue }
+
+            let c1_cell_cands = [0u16; 128]
+            let c2_cell_cands = [0u16; 128]
+            let c1_dig_lo = [0u64; 16]
+            let c1_dig_hi = [0u64; 16]
+            let c2_dig_lo = [0u64; 16]
+            let c2_dig_hi = [0u64; 16]
+
+            for i in 0u64..comp_len {
+                let node = comp_nodes[i & 1023u64].to_u64() & 1023u64
+                let c = (node / 9u64) & 127u64
+                let d = (node % 9u64) & 15u64
+                let dbit = 1u16 << d.to_u16()
+                if color[node] == 1u8 {
+                    c1_cell_cands[c] = c1_cell_cands[c] | dbit
+                    if c < 64u64 {
+                        c1_dig_lo[d] = c1_dig_lo[d] | (1u64 << c)
+                    } else {
+                        c1_dig_hi[d] = c1_dig_hi[d] | (1u64 << (c - 64u64))
+                    }
+                } else {
+                    c2_cell_cands[c] = c2_cell_cands[c] | dbit
+                    if c < 64u64 {
+                        c2_dig_lo[d] = c2_dig_lo[d] | (1u64 << c)
+                    } else {
+                        c2_dig_hi[d] = c2_dig_hi[d] | (1u64 << (c - 64u64))
+                    }
+                }
+            }
+
+            // Check contradiction rules (1, 2, 6) BEFORE Rules 3/4/5
+            if med_has_twice_in_cell(c1_cell_cands) {
+                return med_elim_color(t, mut s, color, comp_nodes, comp_len, 1u8)
+            }
+            if med_has_twice_in_cell(c2_cell_cands) {
+                return med_elim_color(t, mut s, color, comp_nodes, comp_len, 2u8)
+            }
+            if med_has_twice_in_unit(t, color, comp_nodes, comp_len, 1u8, c1_dig_lo, c1_dig_hi) {
+                return med_elim_color(t, mut s, color, comp_nodes, comp_len, 1u8)
+            }
+            if med_has_twice_in_unit(t, color, comp_nodes, comp_len, 2u8, c2_dig_lo, c2_dig_hi) {
+                return med_elim_color(t, mut s, color, comp_nodes, comp_len, 2u8)
+            }
+            if med_empties_any_cell(t, s, c1_cell_cands, c1_dig_lo, c1_dig_hi) {
+                return med_elim_color(t, mut s, color, comp_nodes, comp_len, 1u8)
+            }
+            if med_empties_any_cell(t, s, c2_cell_cands, c2_dig_lo, c2_dig_hi) {
+                return med_elim_color(t, mut s, color, comp_nodes, comp_len, 2u8)
+            }
+
+            let changed = false
+
+            // Rule 3: Two Colours in a Cell
+            for c in 0u64..81u64 {
+                let c1m = c1_cell_cands[c]
+                let c2m = c2_cell_cands[c]
+                if c1m != 0u16 && c2m != 0u16 {
+                    let uncolored = s.cands[c] & (~(c1m | c2m))
+                    if uncolored != 0u16 {
+                        if elim_mask(t, mut s, c, uncolored) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+
+            // Rule 4: Two Colours Elsewhere (same digit)
+            for d in 0u64..9u64 {
+                let lo1 = c1_dig_lo[d]
+                let hi1 = c1_dig_hi[d]
+                let lo2 = c2_dig_lo[d]
+                let hi2 = c2_dig_hi[d]
+                if (lo1 | hi1) != 0u64 && (lo2 | hi2) != 0u64 {
+                    let (p1_lo, p1_hi) = med_peers_union(t, lo1, hi1)
+                    let (p2_lo, p2_hi) = med_peers_union(t, lo2, hi2)
+                    let both_lo = p1_lo & p2_lo & (~(lo1 | lo2))
+                    let both_hi = p1_hi & p2_hi & (~(hi1 | hi2))
+                    if (both_lo | both_hi) != 0u64 {
+                        if elim_digit_in_bits(t, mut s, both_lo, both_hi, d) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+
+            // Rule 5: Two Colours Unit + Cell
+            for c in 0u64..81u64 {
+                let c1m = c1_cell_cands[c]
+                let c2m = c2_cell_cands[c]
+                if c1m != 0u16 || c2m != 0u16 {
+                    let uncolored = s.cands[c] & (~(c1m | c2m))
+                    if uncolored != 0u16 {
+                        let plo = t.peer_lo[c]
+                        let phi = t.peer_hi[c]
+                        let um = uncolored
+                        while um != 0u16 {
+                            let d = um.trailing_zeros().to_u64() & 15u64
+                            um = um & (um - 1u16)
+                            let hit1 = c1m != 0u16 && ((plo & c2_dig_lo[d]) != 0u64 || (phi & c2_dig_hi[d]) != 0u64)
+                            let hit2 = c2m != 0u16 && ((plo & c1_dig_lo[d]) != 0u64 || (phi & c1_dig_hi[d]) != 0u64)
+                            if hit1 || hit2 {
+                                if elim_digit(t, mut s, c, d) {
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if changed { return true }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 25: X-Cycles (Part 1 — Continuous) ====================
+
+@overflow(wrap)
+priv fn xc1_try_digit(t: Tables, mut s: SolverState, d: u64) -> bool {
+    let dbit = 1u16 << d.to_u16()
+    let cand_lo: u64 = 0u64
+    let cand_hi: u64 = 0u64
+    for c in 0u64..64u64 {
+        if (s.cands[c & 127u64] & dbit) != 0u16 {
+            cand_lo = cand_lo | (1u64 << c)
+        }
+    }
+    for c in 64u64..81u64 {
+        if (s.cands[c & 127u64] & dbit) != 0u16 {
+            cand_hi = cand_hi | (1u64 << (c - 64u64))
+        }
+    }
+
+    let strong_lo = [0u64; 128]
+    let strong_hi = [0u64; 128]
+    let has_strong_lo: u64 = 0u64
+    let has_strong_hi: u64 = 0u64
+
+    for u in 0u64..27u64 {
+        let pm = s.unit_dig[(u * 9u64 + d) & 255u64]
+        if pm.popcount() == 2u16 {
+            let p0 = pm.trailing_zeros().to_u64()
+            let p1 = (pm & (pm - 1u16)).trailing_zeros().to_u64()
+            if p0 < 9u64 && p1 < 9u64 {
+                let a = t.units[u & 31u64][p0].to_u64() & 127u64
+                let b = t.units[u & 31u64][p1].to_u64() & 127u64
+                if b < 64u64 {
+                    strong_lo[a] = strong_lo[a] | (1u64 << b)
+                    has_strong_lo = has_strong_lo | (1u64 << b)
+                } else {
+                    strong_hi[a] = strong_hi[a] | (1u64 << (b - 64u64))
+                    has_strong_hi = has_strong_hi | (1u64 << (b - 64u64))
+                }
+                if a < 64u64 {
+                    strong_lo[b] = strong_lo[b] | (1u64 << a)
+                    has_strong_lo = has_strong_lo | (1u64 << a)
+                } else {
+                    strong_hi[b] = strong_hi[b] | (1u64 << (a - 64u64))
+                    has_strong_hi = has_strong_hi | (1u64 << (a - 64u64))
+                }
+            }
+        }
+    }
+    if (has_strong_lo | has_strong_hi) == 0u64 { return false }
+
+    // Pure register wave-bitset BFS from each strong-link cell
+    let roots_lo = has_strong_lo
+    let roots_hi = has_strong_hi
+    for rhalf in 0u64..2u64 {
+        let rbits = if rhalf == 0u64 { roots_lo } else { roots_hi }
+        let rbase = rhalf * 64u64
+        while rbits != 0u64 {
+            let u = (rbase + rbits.trailing_zeros()) & 127u64
+            rbits = rbits & (rbits - 1u64)
+
+            let vis_f_lo: u64 = if u < 64u64 { 1u64 << u } else { 0u64 }
+            let vis_f_hi: u64 = if u >= 64u64 { 1u64 << (u - 64u64) } else { 0u64 }
+            let vis_t_lo: u64 = 0u64
+            let vis_t_hi: u64 = 0u64
+            let ff_lo = vis_f_lo
+            let ff_hi = vis_f_hi
+            let pu_lo = t.peer_lo[u]
+            let pu_hi = t.peer_hi[u]
+
+            while (ff_lo | ff_hi) != 0u64 {
+                let nt_lo: u64 = 0u64
+                let nt_hi: u64 = 0u64
+                let m0 = ff_lo
+                while m0 != 0u64 {
+                    let c = m0.trailing_zeros() & 127u64
+                    m0 = m0 & (m0 - 1u64)
+                    nt_lo = nt_lo | strong_lo[c]
+                    nt_hi = nt_hi | strong_hi[c]
+                }
+                let m1 = ff_hi
+                while m1 != 0u64 {
+                    let c = (64u64 + m1.trailing_zeros()) & 127u64
+                    m1 = m1 & (m1 - 1u64)
+                    nt_lo = nt_lo | strong_lo[c]
+                    nt_hi = nt_hi | strong_hi[c]
+                }
+                nt_lo = nt_lo & (~vis_t_lo)
+                nt_hi = nt_hi & (~vis_t_hi)
+                if (nt_lo | nt_hi) == 0u64 { break }
+                vis_t_lo = vis_t_lo | nt_lo
+                vis_t_hi = vis_t_hi | nt_hi
+
+                // Check cells in nt that see root u
+                let hit_lo = nt_lo & pu_lo
+                let hit_hi = nt_hi & pu_hi
+                let h0 = hit_lo
+                while h0 != 0u64 {
+                    let v = h0.trailing_zeros() & 127u64
+                    h0 = h0 & (h0 - 1u64)
+                    let elo = pu_lo & t.peer_lo[v] & cand_lo
+                    let ehi = pu_hi & t.peer_hi[v] & cand_hi
+                    if (elo | ehi) != 0u64 {
+                        if elim_digit_in_bits(t, mut s, elo, ehi, d) { return true }
+                    }
+                }
+                let h1 = hit_hi
+                while h1 != 0u64 {
+                    let v = (64u64 + h1.trailing_zeros()) & 127u64
+                    h1 = h1 & (h1 - 1u64)
+                    let elo = pu_lo & t.peer_lo[v] & cand_lo
+                    let ehi = pu_hi & t.peer_hi[v] & cand_hi
+                    if (elo | ehi) != 0u64 {
+                        if elim_digit_in_bits(t, mut s, elo, ehi, d) { return true }
+                    }
+                }
+
+                // Weak step: only expand into cells that have strong links!
+                let nf_lo: u64 = 0u64
+                let nf_hi: u64 = 0u64
+                let t0 = nt_lo
+                while t0 != 0u64 {
+                    let c = t0.trailing_zeros() & 127u64
+                    t0 = t0 & (t0 - 1u64)
+                    nf_lo = nf_lo | t.peer_lo[c]
+                    nf_hi = nf_hi | t.peer_hi[c]
+                }
+                let t1 = nt_hi
+                while t1 != 0u64 {
+                    let c = (64u64 + t1.trailing_zeros()) & 127u64
+                    t1 = t1 & (t1 - 1u64)
+                    nf_lo = nf_lo | t.peer_lo[c]
+                    nf_hi = nf_hi | t.peer_hi[c]
+                }
+                ff_lo = nf_lo & has_strong_lo & (~vis_f_lo)
+                ff_hi = nf_hi & has_strong_hi & (~vis_f_hi)
+                vis_f_lo = vis_f_lo | ff_lo
+                vis_f_hi = vis_f_hi | ff_hi
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+fn step_x_cycles_p1(t: Tables, mut s: SolverState) -> bool {
+    for d in 0u64..9u64 {
+        if xc1_try_digit(t, mut s, d) {
+            return true
+        }
+    }
+    false
+}
+
+// ==================== Strategy 26: X-Cycles (Part 2 — Discontinuous) ====================
+
+@overflow(wrap)
+@inline
+priv fn xc2_build_graph(
+    t: Tables,
+    s: SolverState,
+    d: u64,
+    mut strong_lo: [u64; 128],
+    mut strong_hi: [u64; 128]
+) -> (bool, u64, u64) {
+    let any_links = false
+    for u in 0u64..27u64 {
+        let pm = s.unit_dig[(u * 9u64 + d) & 255u64]
+        if pm.popcount() == 2u16 {
+            let p1 = pm.trailing_zeros().to_u64()
+            let pm2 = pm & (pm - 1u16)
+            let p2 = pm2.trailing_zeros().to_u64()
+            if p1 < 9u64 && p2 < 9u64 {
+                let um = u & 31u64
+                let c1 = t.units[um][p1].to_u64() & 127u64
+                let c2 = t.units[um][p2].to_u64() & 127u64
+                for end in 0u64..2u64 {
+                    let src = if end == 0u64 { c1 } else { c2 }
+                    let dst = if end == 0u64 { c2 } else { c1 }
+                    if dst < 64u64 {
+                        strong_lo[src] = strong_lo[src] | (1u64 << dst)
+                    } else {
+                        strong_hi[src] = strong_hi[src] | (1u64 << (dst - 64u64))
+                    }
+                }
+                any_links = true
+            }
+        }
+    }
+    if !any_links {
+        return (false, 0u64, 0u64)
+    }
+
+    let dbit = 1u16 << d.to_u16()
+    let cand_lo: u64 = 0u64
+    let cand_hi: u64 = 0u64
+    for cell in 0u64..81u64 {
+        if (s.cands[cell] & dbit) != 0u16 {
+            if cell < 64u64 {
+                cand_lo = cand_lo | (1u64 << cell)
+            } else {
+                cand_hi = cand_hi | (1u64 << (cell - 64u64))
+            }
+        }
+    }
+    (true, cand_lo, cand_hi)
+}
+
+@overflow(wrap)
+fn step_x_cycles_p2(t: Tables, mut s: SolverState) -> bool {
+    for d in 0u64..9u64 {
+        let strong_lo = [0u64; 128]
+        let strong_hi = [0u64; 128]
+        let (any_links, cand_lo, cand_hi) = xc2_build_graph(t, s, d, mut strong_lo, mut strong_hi)
+        if !any_links { continue }
+
+        let dbit = 1u16 << d.to_u16()
+        let has_strong_lo: u64 = 0u64
+        let has_strong_hi: u64 = 0u64
+        for u in 0u64..81u64 {
+            if (strong_lo[u] | strong_hi[u]) != 0u64 {
+                if u < 64u64 {
+                    has_strong_lo = has_strong_lo | (1u64 << u)
+                } else {
+                    has_strong_hi = has_strong_hi | (1u64 << (u - 64u64))
+                }
+            }
+        }
+
+        // Single-pass wave-bitset BFS per strong-link cell u:
+        // - Rule 2: if (u, 0) reaches (u, 1), force u == d immediately.
+        // - Rule 3: any candidate e seeing both u and any reached (v, 1) has (e,1)->(u,0)->*(v,1)->(e,0)!
+        let r3_lo: u64 = 0u64
+        let r3_hi: u64 = 0u64
+
+        for rhalf in 0u64..2u64 {
+            let rbits = if rhalf == 0u64 { has_strong_lo } else { has_strong_hi }
+            let rbase = rhalf * 64u64
+            while rbits != 0u64 {
+                let u = (rbase + rbits.trailing_zeros()) & 127u64
+                rbits = rbits & (rbits - 1u64)
+
+                let u_lo: u64 = if u < 64u64 { 1u64 << u } else { 0u64 }
+                let u_hi: u64 = if u >= 64u64 { 1u64 << (u - 64u64) } else { 0u64 }
+                let vis_f_lo = u_lo
+                let vis_f_hi = u_hi
+                let vis_t_lo: u64 = 0u64
+                let vis_t_hi: u64 = 0u64
+                let ff_lo = u_lo
+                let ff_hi = u_hi
+                let reach_peers_lo: u64 = 0u64
+                let reach_peers_hi: u64 = 0u64
+
+                while (ff_lo | ff_hi) != 0u64 {
+                    let nt_lo: u64 = 0u64
+                    let nt_hi: u64 = 0u64
+                    let m0 = ff_lo
+                    while m0 != 0u64 {
+                        let c = m0.trailing_zeros() & 127u64
+                        m0 = m0 & (m0 - 1u64)
+                        nt_lo = nt_lo | strong_lo[c]
+                        nt_hi = nt_hi | strong_hi[c]
+                    }
+                    let m1 = ff_hi
+                    while m1 != 0u64 {
+                        let c = (64u64 + m1.trailing_zeros()) & 127u64
+                        m1 = m1 & (m1 - 1u64)
+                        nt_lo = nt_lo | strong_lo[c]
+                        nt_hi = nt_hi | strong_hi[c]
+                    }
+                    nt_lo = nt_lo & (~vis_t_lo)
+                    nt_hi = nt_hi & (~vis_t_hi)
+                    if (nt_lo | nt_hi) == 0u64 { break }
+                    vis_t_lo = vis_t_lo | nt_lo
+                    vis_t_hi = vis_t_hi | nt_hi
+
+                    // Rule 2: Strong + Strong meeting at u
+                    if ((nt_lo & u_lo) | (nt_hi & u_hi)) != 0u64 {
+                        if elim_mask(t, mut s, u, (~dbit) & 0x1ffu16) { return true }
+                        if elim_digit_in_bits(t, mut s, t.peer_lo[u], t.peer_hi[u], d) { return true }
+                    }
+
+                    // Expand weak links (union of peers of nt)
+                    let nf_lo: u64 = 0u64
+                    let nf_hi: u64 = 0u64
+                    let t0 = nt_lo
+                    while t0 != 0u64 {
+                        let c = t0.trailing_zeros() & 127u64
+                        t0 = t0 & (t0 - 1u64)
+                        nf_lo = nf_lo | t.peer_lo[c]
+                        nf_hi = nf_hi | t.peer_hi[c]
+                    }
+                    let t1 = nt_hi
+                    while t1 != 0u64 {
+                        let c = (64u64 + t1.trailing_zeros()) & 127u64
+                        t1 = t1 & (t1 - 1u64)
+                        nf_lo = nf_lo | t.peer_lo[c]
+                        nf_hi = nf_hi | t.peer_hi[c]
+                    }
+                    reach_peers_lo = reach_peers_lo | nf_lo
+                    reach_peers_hi = reach_peers_hi | nf_hi
+                    ff_lo = nf_lo & has_strong_lo & (~vis_f_lo)
+                    ff_hi = nf_hi & has_strong_hi & (~vis_f_hi)
+                    vis_f_lo = vis_f_lo | ff_lo
+                    vis_f_hi = vis_f_hi | ff_hi
+                }
+
+                // Rule 3 targets: candidates e seeing both u and some reached (v, 1)
+                r3_lo = r3_lo | (t.peer_lo[u] & reach_peers_lo & cand_lo)
+                r3_hi = r3_hi | (t.peer_hi[u] & reach_peers_hi & cand_hi)
+            }
+        }
+
+        if r3_lo != 0u64 {
+            let e = r3_lo.trailing_zeros() & 127u64
+            if elim_digit(t, mut s, e, d) { return true }
+        }
+        if r3_hi != 0u64 {
+            let e = (64u64 + r3_hi.trailing_zeros()) & 127u64
+            if elim_digit(t, mut s, e, d) { return true }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 27: SK Loops ====================
+
+@overflow(wrap)
+@inline
+priv fn sk_other_two(base: u64, anchor: u64) -> (u64, u64) {
+    let d = anchor - base
+    let a = base + (if d == 0u64 { 1u64 } else { 0u64 })
+    let b = base + (if d == 2u64 { 1u64 } else { 2u64 })
+    (a, b)
+}
+
+@overflow(wrap)
+@inline
+priv fn sk_try_loop(t: Tables, mut s: SolverState, arm_c0: [u64; 8], arm_c1: [u64; 8], houses: [u64; 8]) -> bool {
+    let m_arr = [0u16; 8]
+    let n: u64 = 0u64
+    for k in 0u64..8u64 {
+        let km = k & 7u64
+        let c0 = arm_c0[km] & 127u64
+        let c1 = arm_c1[km] & 127u64
+        let m0 = s.cands[c0]
+        let m1 = s.cands[c1]
+        if m0 == 0u16 && m1 == 0u16 { return false }
+        if m0 != 0u16 { n = n + 1u64 }
+        if m1 != 0u16 { n = n + 1u64 }
+        m_arr[km] = m0 | m1
+    }
+
+    let d_arr = [0u16; 8]
+    let sum_d: u64 = 0u64
+    for e in 0u64..8u64 {
+        let em = e & 7u64
+        let de = m_arr[em] & m_arr[(e + 1u64) & 7u64]
+        d_arr[em] = de
+        sum_d = sum_d + de.popcount().to_u64()
+    }
+    if sum_d != n { return false }
+
+    for k in 0u64..8u64 {
+        let prev_d = d_arr[(k + 7u64) & 7u64]
+        let next_d = d_arr[k & 7u64]
+        if (m_arr[k & 7u64] & (~(prev_d | next_d))) != 0u16 {
+            return false
+        }
+    }
+
+    let changed = false
+    for e in 0u64..8u64 {
+        let em = e & 7u64
+        let de = d_arr[em]
+        if de == 0u16 { continue }
+        let h = houses[em] & 31u64
+        let a0 = arm_c0[em] & 127u64
+        let a1 = arm_c1[em] & 127u64
+        let ne = (e + 1u64) & 7u64
+        let b0 = arm_c0[ne] & 127u64
+        let b1 = arm_c1[ne] & 127u64
+        for pos in 0u64..9u64 {
+            let cell = t.units[h][pos].to_u64() & 127u64
+            if cell != a0 && cell != a1 && cell != b0 && cell != b1 {
+                if elim_mask(t, mut s, cell, de) {
+                    changed = true
+                }
+            }
+        }
+    }
+
+    for k in 0u64..8u64 {
+        let km = k & 7u64
+        let overlap = d_arr[(k + 7u64) & 7u64] & d_arr[km]
+        if overlap != 0u16 {
+            let c0 = arm_c0[km] & 127u64
+            let c1 = arm_c1[km] & 127u64
+            if elim_mask(t, mut s, c0, overlap) { changed = true }
+            if elim_mask(t, mut s, c1, overlap) { changed = true }
+        }
+    }
+
+    changed
+}
+
+@overflow(wrap)
+fn step_sk_loops(t: Tables, mut s: SolverState) -> bool {
+    for b1 in 0u64..2u64 {
+        let b1_r = b1 * 3u64
+        for b2 in (b1 + 1u64)..3u64 {
+            let b2_r = b2 * 3u64
+            for s1 in 0u64..2u64 {
+                let s1_c = s1 * 3u64
+                for s2 in (s1 + 1u64)..3u64 {
+                    let s2_c = s2 * 3u64
+                    let bx0 = b1 * 3u64 + s1
+                    let bx1 = b1 * 3u64 + s2
+                    let bx2 = b2 * 3u64 + s2
+                    let bx3 = b2 * 3u64 + s1
+
+                    for r1 in b1_r..(b1_r + 3u64) {
+                        let (r1_a, r1_b) = sk_other_two(b1_r, r1)
+                        for c1 in s1_c..(s1_c + 3u64) {
+                            let (c1_a, c1_b) = sk_other_two(s1_c, c1)
+                            if (s.cands[(r1_a * 9u64 + c1) & 127u64] | s.cands[(r1_b * 9u64 + c1) & 127u64]) == 0u16 { continue }
+                            if (s.cands[(r1 * 9u64 + c1_a) & 127u64] | s.cands[(r1 * 9u64 + c1_b) & 127u64]) == 0u16 { continue }
+                            for c2 in s2_c..(s2_c + 3u64) {
+                                let (c2_a, c2_b) = sk_other_two(s2_c, c2)
+                                if (s.cands[(r1 * 9u64 + c2_a) & 127u64] | s.cands[(r1 * 9u64 + c2_b) & 127u64]) == 0u16 { continue }
+                                if (s.cands[(r1_a * 9u64 + c2) & 127u64] | s.cands[(r1_b * 9u64 + c2) & 127u64]) == 0u16 { continue }
+                                for r2 in b2_r..(b2_r + 3u64) {
+                                    let (r2_a, r2_b) = sk_other_two(b2_r, r2)
+                                    if (s.cands[(r2_a * 9u64 + c2) & 127u64] | s.cands[(r2_b * 9u64 + c2) & 127u64]) == 0u16 { continue }
+                                    if (s.cands[(r2 * 9u64 + c2_a) & 127u64] | s.cands[(r2 * 9u64 + c2_b) & 127u64]) == 0u16 { continue }
+                                    if (s.cands[(r2 * 9u64 + c1_a) & 127u64] | s.cands[(r2 * 9u64 + c1_b) & 127u64]) == 0u16 { continue }
+                                    if (s.cands[(r2_a * 9u64 + c1) & 127u64] | s.cands[(r2_b * 9u64 + c1) & 127u64]) == 0u16 { continue }
+                                    let arm_c0 = [r1_a * 9u64 + c1, r1 * 9u64 + c1_a, r1 * 9u64 + c2_a, r1_a * 9u64 + c2, r2_a * 9u64 + c2, r2 * 9u64 + c2_a, r2 * 9u64 + c1_a, r2_a * 9u64 + c1]
+                                    let arm_c1 = [r1_b * 9u64 + c1, r1 * 9u64 + c1_b, r1 * 9u64 + c2_b, r1_b * 9u64 + c2, r2_b * 9u64 + c2, r2 * 9u64 + c2_b, r2 * 9u64 + c1_b, r2_b * 9u64 + c1]
+                                    let houses = [18u64 + bx0, r1, 18u64 + bx1, 9u64 + c2, 18u64 + bx2, r2, 18u64 + bx3, 9u64 + c1]
+                                    if sk_try_loop(t, mut s, arm_c0, arm_c1, houses) {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 28: Grouped X-Cycles ====================
+
+@inline
+priv fn gxc_weak_see(
+    nu_lo: u64,
+    nu_hi: u64,
+    pu_lo: u64,
+    pu_hi: u64,
+    nv_lo: u64,
+    nv_hi: u64
+) -> bool {
+    (nu_lo & nv_lo) == 0u64
+        && (nu_hi & nv_hi) == 0u64
+        && (nv_lo & pu_lo) == nv_lo
+        && (nv_hi & pu_hi) == nv_hi
+}
+
+@overflow(wrap)
+@inline
+priv fn gxc_add_dir_strong(
+    mut s_deg: [u8; 256],
+    mut s_adj: [[u8; 16]; 256],
+    src: u64,
+    dst: u64
+) {
+    let sm = src & 255u64
+    let deg = s_deg[sm].to_u64()
+    let du8 = dst.to_u8()
+    for k in 0u64..deg {
+        if s_adj[sm][k & 15u64] == du8 { return }
+    }
+    if deg < 16u64 {
+        s_adj[sm][deg & 15u64] = du8
+        s_deg[sm] = (deg + 1u64).to_u8()
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn gxc_run_bfs(
+    t: Tables,
+    mut s: SolverState,
+    d: u64,
+    dbit: u16,
+    cand_lo: u64,
+    cand_hi: u64,
+    n_nodes: u64,
+    n_lo: [u64; 256],
+    n_hi: [u64; 256],
+    p_lo: [u64; 256],
+    p_hi: [u64; 256],
+    is_single: [u8; 256],
+    single_cell: [u8; 256],
+    s_deg: [u8; 256],
+    s_adj: [[u8; 16]; 256]
+) -> bool {
+    let sn_orig = [0u8; 256]
+    let orig_to_sn = [255u8; 256]
+    let n_sn: u64 = 0u64
+    for v in 0u64..n_nodes {
+        let vm = v & 255u64
+        if s_deg[vm] != 0u8 {
+            let si = n_sn & 255u64
+            sn_orig[si] = v.to_u8()
+            orig_to_sn[vm] = n_sn.to_u8()
+            n_sn = n_sn + 1u64
+        }
+    }
+    if n_sn < 2u64 { return false }
+
+    let n_words = (n_sn + 63u64) / 64u64
+    let sn_s = [[0u64; 4]; 256]
+    let sn_w = [[0u64; 4]; 256]
+    let sn_nlo = [0u64; 256]
+    let sn_nhi = [0u64; 256]
+    let sn_plo = [0u64; 256]
+    let sn_phi = [0u64; 256]
+
+    for a in 0u64..n_sn {
+        let am = a & 255u64
+        let orig = sn_orig[am].to_u64() & 255u64
+        sn_nlo[am] = n_lo[orig]
+        sn_nhi[am] = n_hi[orig]
+        sn_plo[am] = p_lo[orig]
+        sn_phi[am] = p_hi[orig]
+        let deg = s_deg[orig].to_u64()
+        for k in 0u64..deg {
+            let dst_orig = s_adj[orig][k & 15u64].to_u64() & 255u64
+            let dst = orig_to_sn[dst_orig].to_u64()
+            if dst < n_sn {
+                sn_s[am][(dst >> 6u64) & 3u64] = sn_s[am][(dst >> 6u64) & 3u64] | (1u64 << (dst & 63u64))
+            }
+        }
+    }
+
+    for a in 0u64..n_sn {
+        let am = a & 255u64
+        let nlo_a = sn_nlo[am]
+        let nhi_a = sn_nhi[am]
+        let plo_a = sn_plo[am]
+        let phi_a = sn_phi[am]
+        for b in (a + 1u64)..n_sn {
+            let bm = b & 255u64
+            if gxc_weak_see(nlo_a, nhi_a, plo_a, phi_a, sn_nlo[bm], sn_nhi[bm]) {
+                sn_w[am][(bm >> 6u64) & 3u64] = sn_w[am][(bm >> 6u64) & 3u64] | (1u64 << (bm & 63u64))
+                sn_w[bm][(am >> 6u64) & 3u64] = sn_w[bm][(am >> 6u64) & 3u64] | (1u64 << (am & 63u64))
+            }
+        }
+    }
+
+    for a in 0u64..n_sn {
+        let am = a & 255u64
+        let orig_a = sn_orig[am].to_u64() & 255u64
+        let pa_lo = sn_plo[am]
+        let pa_hi = sn_phi[am]
+        let na_lo = sn_nlo[am]
+        let na_hi = sn_nhi[am]
+
+        let vis_f = [0u64; 4]
+        let vis_t = [0u64; 4]
+        let ff = [0u64; 4]
+        let aw = (am >> 6u64) & 3u64
+        let abit = 1u64 << (am & 63u64)
+        vis_f[aw] = abit
+        ff[aw] = abit
+
+        loop {
+            let nt = [0u64; 4]
+            let any_f = false
+            for w in 0u64..n_words {
+                let wm = w & 3u64
+                let bits = ff[wm]
+                while bits != 0u64 {
+                    let x = ((wm << 6u64) + bits.trailing_zeros()) & 255u64
+                    bits = bits & (bits - 1u64)
+                    for kw in 0u64..n_words {
+                        let km = kw & 3u64
+                        nt[km] = nt[km] | sn_s[x][km]
+                    }
+                    any_f = true
+                }
+            }
+            if !any_f { break }
+
+            let any_t = false
+            for w in 0u64..n_words {
+                let wm = w & 3u64
+                let nv = nt[wm] & (~vis_t[wm])
+                nt[wm] = nv
+                if nv != 0u64 {
+                    vis_t[wm] = vis_t[wm] | nv
+                    any_t = true
+                }
+            }
+            if !any_t { break }
+
+            for w in 0u64..n_words {
+                let wm = w & 3u64
+                let bits = nt[wm]
+                while bits != 0u64 {
+                    let b = ((wm << 6u64) + bits.trailing_zeros()) & 255u64
+                    bits = bits & (bits - 1u64)
+                    if b == am {
+                        if is_single[orig_a] == 1u8 {
+                            let c_u = single_cell[orig_a].to_u64() & 127u64
+                            if elim_mask(t, mut s, c_u, (~dbit) & 0x1ffu16) {
+                                return true
+                            }
+                        }
+                        if ((pa_lo & cand_lo) | (pa_hi & cand_hi)) != 0u64 {
+                            if elim_digit_in_bits(t, mut s, pa_lo & cand_lo, pa_hi & cand_hi, d) {
+                                return true
+                            }
+                        }
+                    } else {
+                        let elo = pa_lo & sn_plo[b] & cand_lo & (~(na_lo | sn_nlo[b]))
+                        let ehi = pa_hi & sn_phi[b] & cand_hi & (~(na_hi | sn_nhi[b]))
+                        if (elo | ehi) != 0u64 {
+                            if elim_digit_in_bits(t, mut s, elo, ehi, d) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+
+            let nf = [0u64; 4]
+            for w in 0u64..n_words {
+                let wm = w & 3u64
+                let bits = nt[wm]
+                while bits != 0u64 {
+                    let x = ((wm << 6u64) + bits.trailing_zeros()) & 255u64
+                    bits = bits & (bits - 1u64)
+                    for kw in 0u64..n_words {
+                        let km = kw & 3u64
+                        nf[km] = nf[km] | sn_w[x][km]
+                    }
+                }
+            }
+            let any_nf = false
+            for w in 0u64..n_words {
+                let wm = w & 3u64
+                let nv = nf[wm] & (~vis_f[wm])
+                ff[wm] = nv
+                if nv != 0u64 {
+                    vis_f[wm] = vis_f[wm] | nv
+                    any_nf = true
+                }
+            }
+            if !any_nf { break }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn gxc_step_digit(t: Tables, mut s: SolverState, d: u64) -> bool {
+    let dbit = 1u16 << d.to_u16()
+
+    let n_lo = [0u64; 256]
+    let n_hi = [0u64; 256]
+    let p_lo = [0u64; 256]
+    let p_hi = [0u64; 256]
+    let is_single = [0u8; 256]
+    let single_cell = [0u8; 256]
+    let u_nodes = [[0u8; 32]; 32]
+    let u_cnt = [0u8; 32]
+    let u_mask_lo = [0u64; 32]
+    let u_mask_hi = [0u64; 32]
+    let cand_lo: u64 = 0u64
+    let cand_hi: u64 = 0u64
+    let n_nodes: u64 = 0u64
+
+    // 1a. Single-cell nodes (0..n_single) — register directly into their 3 units
+    for c in 0u64..81u64 {
+        if (s.cands[c] & dbit) != 0u16 {
+            let ni = n_nodes & 255u64
+            let clo = if c < 64u64 { 1u64 << c } else { 0u64 }
+            let chi = if c >= 64u64 { 1u64 << (c - 64u64) } else { 0u64 }
+            n_lo[ni] = clo
+            n_hi[ni] = chi
+            p_lo[ni] = t.peer_lo[c]
+            p_hi[ni] = t.peer_hi[c]
+            is_single[ni] = 1u8
+            single_cell[ni] = c.to_u8()
+            cand_lo = cand_lo | clo
+            cand_hi = cand_hi | chi
+
+            let ur = t.cell_row[c].to_u64() & 31u64
+            let uc = (9u64 + t.cell_col[c].to_u64()) & 31u64
+            let ub = (18u64 + t.cell_box[c].to_u64()) & 31u64
+            u_mask_lo[ur] = u_mask_lo[ur] | clo; u_mask_hi[ur] = u_mask_hi[ur] | chi
+            u_mask_lo[uc] = u_mask_lo[uc] | clo; u_mask_hi[uc] = u_mask_hi[uc] | chi
+            u_mask_lo[ub] = u_mask_lo[ub] | clo; u_mask_hi[ub] = u_mask_hi[ub] | chi
+
+            let cr = u_cnt[ur].to_u64()
+            if cr < 32u64 { u_nodes[ur][cr & 31u64] = n_nodes.to_u8(); u_cnt[ur] = (cr + 1u64).to_u8() }
+            let cc = u_cnt[uc].to_u64()
+            if cc < 32u64 { u_nodes[uc][cc & 31u64] = n_nodes.to_u8(); u_cnt[uc] = (cc + 1u64).to_u8() }
+            let cb = u_cnt[ub].to_u64()
+            if cb < 32u64 { u_nodes[ub][cb & 31u64] = n_nodes.to_u8(); u_cnt[ub] = (cb + 1u64).to_u8() }
+
+            n_nodes = n_nodes + 1u64
+        }
+    }
+    let n_single = n_nodes
+    if n_single < 2u64 { return false }
+
+    // 1b. Box-line group nodes — register directly into their 2 units (line + box)
+    for axis in 0u64..2u64 {
+        let by_row = axis == 0u64
+        let unit_base = if by_row { 0u64 } else { 9u64 }
+        for line in 0u64..9u64 {
+            let umask = s.unit_dig[((unit_base + line) * 9u64 + d) & 255u64]
+            if umask == 0u16 { continue }
+            for seg in 0u64..3u64 {
+                let sub = umask & (0x7u16 << (seg * 3u64).to_u16())
+                if sub.popcount() >= 2u16 {
+                    let lo: u64 = 0u64
+                    let hi: u64 = 0u64
+                    let plo: u64 = 0xffffffffffffffffu64
+                    let phi: u64 = 0x1ffffu64
+                    let rem = sub
+                    while rem != 0u16 {
+                        let pos = rem.trailing_zeros().to_u64()
+                        rem = rem & (rem - 1u16)
+                        let cell = (if by_row { line * 9u64 + pos } else { pos * 9u64 + line }) & 127u64
+                        if cell < 64u64 { lo = lo | (1u64 << cell) } else { hi = hi | (1u64 << (cell - 64u64)) }
+                        plo = plo & t.peer_lo[cell]
+                        phi = phi & t.peer_hi[cell]
+                    }
+                    let ni = n_nodes & 255u64
+                    n_lo[ni] = lo
+                    n_hi[ni] = hi
+                    p_lo[ni] = plo
+                    p_hi[ni] = phi
+                    is_single[ni] = 0u8
+                    single_cell[ni] = 0u8
+
+                    let ul = (unit_base + line) & 31u64
+                    let bx = if by_row { (line / 3u64) * 3u64 + seg } else { seg * 3u64 + (line / 3u64) }
+                    let ub = (18u64 + bx) & 31u64
+                    let cl = u_cnt[ul].to_u64()
+                    if cl < 32u64 { u_nodes[ul][cl & 31u64] = n_nodes.to_u8(); u_cnt[ul] = (cl + 1u64).to_u8() }
+                    let cb = u_cnt[ub].to_u64()
+                    if cb < 32u64 { u_nodes[ub][cb & 31u64] = n_nodes.to_u8(); u_cnt[ub] = (cb + 1u64).to_u8() }
+
+                    n_nodes = n_nodes + 1u64
+                }
+            }
+        }
+    }
+    if n_nodes == n_single { return false }
+
+    // 2. Build strong links across all 27 units using pre-bucketed u_nodes (O(ucnt^2) instead of O(27*n_nodes))
+    let s_deg = [0u8; 256]
+    let s_adj = [[0u8; 16]; 256]
+    let has_group_strong = false
+
+    for u in 0u64..27u64 {
+        let um = u & 31u64
+        let ucnt = u_cnt[um].to_u64()
+        if ucnt < 2u64 { continue }
+        let u_lo = u_mask_lo[um]
+        let u_hi = u_mask_hi[um]
+
+        for a in 0u64..(ucnt - 1u64) {
+            let v1 = u_nodes[um][a & 31u64].to_u64() & 255u64
+            let n1_lo = n_lo[v1]
+            let n1_hi = n_hi[v1]
+            for b in (a + 1u64)..ucnt {
+                let v2 = u_nodes[um][b & 31u64].to_u64() & 255u64
+                let n2_lo = n_lo[v2]
+                let n2_hi = n_hi[v2]
+                if ((n1_lo & n2_lo) | (n1_hi & n2_hi)) == 0u64
+                    && (n1_lo | n2_lo) == u_lo
+                    && (n1_hi | n2_hi) == u_hi
+                {
+                    gxc_add_dir_strong(mut s_deg, mut s_adj, v1, v2)
+                    gxc_add_dir_strong(mut s_deg, mut s_adj, v2, v1)
+                    if is_single[v1] == 0u8 || is_single[v2] == 0u8 {
+                        has_group_strong = true
+                    }
+                }
+            }
+        }
+    }
+    if !has_group_strong { return false }
+
+    gxc_run_bfs(t, mut s, d, dbit, cand_lo, cand_hi, n_nodes, n_lo, n_hi, p_lo, p_hi, is_single, single_cell, s_deg, s_adj)
+}
+
+@overflow(wrap)
+fn step_grouped_x_cycles(t: Tables, mut s: SolverState) -> bool {
+    for d in 0u64..9u64 {
+        if gxc_step_digit(t, mut s, d) {
+            return true
+        }
+    }
+    false
+}

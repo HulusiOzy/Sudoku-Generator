@@ -1,11 +1,15 @@
 # Sudoku Generator
 
-9x9 Sudoku generator and solver in [Blood](https://blood-lang.org/).
+9x9 minimal Sudoku generator and 49-strategy human solver in [Blood](https://blood-lang.org/).
 
 ```bash
 blood test
 blood build --opt 3 --lto thin -o sudoku
-./sudoku
+./sudoku                 # generate 1 minimal puzzle
+./sudoku --solve <grid>  # solve an 81-char grid with human strategies
+./sudoku --find <id>     # find a puzzle requiring technique <id>
+./sudoku --list          # list all 49 technique IDs
+./sudoku --bench         # run generator + solver benchmark
 ```
 
 # Credit

@@ -1,0 +1,1512 @@
+namespace sudoku
+
+// High-throughput safe-Blood Sudoku generator & uniqueness solver:
+// - 27x u32 JCZSolve band-digit bitboard engine with exact 3x3 permutation-closure tables
+// - Packed u64 lookup tables (jcz_closed_forced, jcz_neigh_col) & hot-first Tables layout
+// - AVX2 std.simd.u32x8 band sweep & cell-candidate extraction + u8x32 branchless clue scan
+// - 1964 Wallace-tree Carry-Save Adder (CSA) vertical popcount in naked-singles/pairs pass
+// - 18-pair intra-band/stack UA4/6/8 pool + dynamic binary-search witness UA harvesting
+// - Known-solution exclusion search + full-guided leaf search + O(k log k) divide-and-conquer
+//   minimization with permutation-preserving forced/UA fixpoint compaction
+
+@derive(Copy)
+pub struct Rng {
+    s0: u64
+    s1: u64
+    s2: u64
+    s3: u64
+}
+
+@overflow(wrap)
+priv fn splitmix64(mut x: u64) -> u64 {
+    x = x + 0x9e3779b97f4a7c15u64
+    let z = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+pub fn Rng.from_seed(seed: u64) -> Rng {
+    let x = seed
+    let s0 = splitmix64(mut x)
+    let s1 = splitmix64(mut x)
+    let s2 = splitmix64(mut x)
+    let s3 = splitmix64(mut x)
+    Rng { s0, s1, s2, s3 }
+}
+
+@overflow(wrap)
+@inline
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    let res = (r.s1 * 5u64).rotate_left(7u64) * 9u64
+    let t = r.s1 << 17u64
+    r.s2 = r.s2 ^ r.s0
+    r.s3 = r.s3 ^ r.s1
+    r.s1 = r.s1 ^ r.s2
+    r.s0 = r.s0 ^ r.s3
+    r.s2 = r.s2 ^ t
+    r.s3 = r.s3.rotate_left(45u64)
+    res
+}
+
+@overflow(wrap)
+@inline
+pub fn Rng.next_bound(mut r: Rng, n: u64) -> u64 {
+    let v = r.next_u64() & 0xffffffffu64
+    (v * n) >> 32u64
+}
+
+pub struct Tables {
+    // Hot JCZ tables first for L1D cache locality and compact offsets
+    jcz_minirow_occ: [u8; 512]
+    jcz_closed_forced: [u64; 512]
+    jcz_neigh_col: [u64; 512]
+    jcz_expand: [u32; 512]
+    jcz_same_band_ok: [u32; 32]
+    jcz_neigh_pair: [u16; 32]
+    jcz_rowbox: [u32; 64]
+    jcz_cell_units: [u32; 128]
+    jcz_cell_pos: [u32; 128]
+    jcz_cell_band: [u8; 128]
+    jcz_cell_bpos: [u8; 128]
+    // Original human-solver tables (publicly accessed by solver/*.blood)
+    cell_row: [u8; 128]
+    cell_col: [u8; 128]
+    cell_box: [u8; 128]
+    cell_boxpos: [u8; 128]
+    cell_unit_bits: [u32; 128]
+    peers: [[u8; 20]; 128]
+    peer_lo: [u64; 128]
+    peer_hi: [u64; 128]
+    units: [[u8; 9]; 32]
+    line_seg: [u8; 512]
+    box_row_seg: [u8; 512]
+    box_col_seg: [u8; 512]
+}
+
+@overflow(wrap)
+pub fn Tables.build() -> Tables {
+    let cell_row = [0u8; 128]
+    let cell_col = [0u8; 128]
+    let cell_box = [0u8; 128]
+    let cell_boxpos = [0u8; 128]
+    let cell_unit_bits = [0u32; 128]
+    let peers = [[0u8; 20]; 128]
+    let peer_lo = [0u64; 128]
+    let peer_hi = [0u64; 128]
+    let units = [[0u8; 9]; 32]
+    let line_seg = [3u8; 512]
+    let box_row_seg = [3u8; 512]
+    let box_col_seg = [3u8; 512]
+
+    let jcz_minirow_occ = [0u8; 512]
+    let jcz_closed_forced = [0u64; 512]
+    let jcz_neigh_col = [0u64; 512]
+    let jcz_expand = [0u32; 512]
+    let jcz_same_band_ok = [0u32; 32]
+    let jcz_neigh_pair = [0u16; 32]
+    let jcz_cell_units = [0u32; 128]
+    let jcz_cell_pos = [0u32; 128]
+    let jcz_cell_band = [0u8; 128]
+    let jcz_cell_bpos = [0u8; 128]
+    let jcz_rowbox = [0u32; 64]
+
+    for i in 0u64..81u64 {
+        let r = i / 9u64
+        let c = i % 9u64
+        let bx = (r / 3u64) * 3u64 + (c / 3u64)
+        let bp = (r % 3u64) * 3u64 + (c % 3u64)
+        cell_row[i] = r.to_u8()
+        cell_col[i] = c.to_u8()
+        cell_box[i] = bx.to_u8()
+        cell_boxpos[i] = bp.to_u8()
+        cell_unit_bits[i] = (1u32 << r.to_u32()) | (1u32 << (9u64 + c).to_u32()) | (1u32 << (18u64 + bx).to_u32())
+
+        let band = r / 3u64
+        let bpos = i % 27u64
+        jcz_cell_band[i] = band.to_u8()
+        jcz_cell_bpos[i] = bpos.to_u8()
+        jcz_cell_pos[i] = 1u32 << bpos.to_u32()
+        jcz_cell_units[i] = (1u32 << (6u64 * band + (r % 3u64)).to_u32())
+                          | (1u32 << (6u64 * band + 3u64 + (c / 3u64)).to_u32())
+                          | (1u32 << (18u64 + c).to_u32())
+
+        let p: u64 = 0u64
+        for cc in 0u64..9u64 {
+            if cc != c {
+                peers[i][p] = (r * 9u64 + cc).to_u8()
+                p = p + 1u64
+            }
+        }
+        for rr in 0u64..9u64 {
+            if rr != r {
+                peers[i][p] = (rr * 9u64 + c).to_u8()
+                p = p + 1u64
+            }
+        }
+        let br = (r / 3u64) * 3u64
+        let bc = (c / 3u64) * 3u64
+        for dr in 0u64..3u64 {
+            for dc in 0u64..3u64 {
+                let rr = br + dr
+                let cc = bc + dc
+                if rr != r && cc != c {
+                    peers[i][p] = (rr * 9u64 + cc).to_u8()
+                    p = p + 1u64
+                }
+            }
+        }
+        let plo: u64 = 0u64
+        let phi: u64 = 0u64
+        for k in 0u64..20u64 {
+            let pk = peers[i][k].to_u64()
+            if pk < 64u64 {
+                plo = plo | (1u64 << pk)
+            } else {
+                phi = phi | (1u64 << (pk - 64u64))
+            }
+        }
+        peer_lo[i] = plo
+        peer_hi[i] = phi
+    }
+
+    for r in 0u64..9u64 {
+        for c in 0u64..9u64 {
+            let idx = (r * 9u64 + c).to_u8()
+            units[r][c] = idx
+            units[9u64 + c][r] = idx
+        }
+    }
+    for bx in 0u64..9u64 {
+        let br = (bx / 3u64) * 3u64
+        let bc = (bx % 3u64) * 3u64
+        for bp in 0u64..9u64 {
+            units[18u64 + bx][bp] = ((br + bp / 3u64) * 9u64 + (bc + bp % 3u64)).to_u8()
+        }
+    }
+
+    for m in 1u64..512u64 {
+        if (m & 0x007u64) == m {
+            line_seg[m] = 0u8
+            box_row_seg[m] = 0u8
+        } else if (m & 0x038u64) == m {
+            line_seg[m] = 1u8
+            box_row_seg[m] = 1u8
+        } else if (m & 0x1c0u64) == m {
+            line_seg[m] = 2u8
+            box_row_seg[m] = 2u8
+        }
+        if (m & 0x049u64) == m {
+            box_col_seg[m] = 0u8
+        } else if (m & 0x092u64) == m {
+            box_col_seg[m] = 1u8
+        } else if (m & 0x124u64) == m {
+            box_col_seg[m] = 2u8
+        }
+    }
+
+    let all27: u32 = 0x07ffffffu32
+    let perms = [0x111u16, 0x0a1u16, 0x10au16, 0x062u16, 0x08cu16, 0x054u16]
+
+    for m in 0u64..512u64 {
+        let occ: u8 = 0u8
+        if (m & 0x007u64) != 0u64 { occ = occ | 1u8 }
+        if (m & 0x038u64) != 0u64 { occ = occ | 2u8 }
+        if (m & 0x1c0u64) != 0u64 { occ = occ | 4u8 }
+        jcz_minirow_occ[m] = occ
+
+        let exp: u32 = 0u32
+        for i in 0u64..9u64 {
+            if (m & (1u64 << i)) != 0u64 {
+                exp = exp | (7u32 << (3u64 * i).to_u32())
+            }
+        }
+        jcz_expand[m] = exp
+    }
+
+    for s in 0u64..512u64 {
+        let su = s.to_u16()
+        let closed: u16 = 0u16
+        let forced: u16 = 0x1ffu16
+        let any = false
+        for k in 0u64..6u64 {
+            let p = perms[k]
+            if (p & su) == p {
+                closed = closed | p
+                forced = forced & p
+                any = true
+            }
+        }
+        let f_mask = if any { forced.to_u64() } else { 0u64 }
+        let cc_mask = jcz_expand[closed.to_u64() & 511u64].to_u64()
+        jcz_closed_forced[s] = cc_mask | (f_mask << 32u64)
+
+        let cs: u64 = 0u64
+        let cleared: u32 = 0u32
+        for b in 0u64..3u64 {
+            let cb = (s >> (3u64 * b)) & 7u64
+            if cb != 0u64 && (cb & (cb - 1u64)) == 0u64 {
+                cs = cs | (0x049u64 << b)
+                let col_j = 3u64 * b + cb.trailing_zeros()
+                cleared = cleared | (0x00040201u32 << col_j.to_u32())
+            }
+        }
+        let nok = (all27 & (~cleared)).to_u64()
+        jcz_neigh_col[s] = nok | (cs << 32u64)
+    }
+
+    for pos in 0u64..27u64 {
+        let r = pos / 9u64
+        let bc = (pos % 9u64) / 3u64
+        let row_mask = 0x1ffu32 << (9u64 * r).to_u32()
+        let box_mask = (7u32 << (3u64 * bc).to_u32()) * 0x00040201u32
+        jcz_same_band_ok[pos] = (all27 & (~(row_mask | box_mask))) | (1u32 << pos.to_u32())
+    }
+
+    for sel in 0u64..64u64 {
+        let m: u32 = 0u32
+        for r in 0u64..3u64 {
+            if (sel & (1u64 << r)) != 0u64 {
+                m = m | (0x1ffu32 << (9u64 * r).to_u32())
+            }
+        }
+        for b in 0u64..3u64 {
+            if (sel & (1u64 << (3u64 + b))) != 0u64 {
+                m = m | ((7u32 << (3u64 * b).to_u32()) * 0x00040201u32)
+            }
+        }
+        jcz_rowbox[sel] = m
+    }
+
+    for sb in 0u64..27u64 {
+        let n1 = (sb + 9u64) % 27u64
+        let n2 = (sb + 18u64) % 27u64
+        jcz_neigh_pair[sb] = (n1 | (n2 << 8u64)).to_u16()
+    }
+
+    Tables {
+        jcz_minirow_occ, jcz_closed_forced, jcz_neigh_col, jcz_expand,
+        jcz_same_band_ok, jcz_neigh_pair, jcz_rowbox,
+        jcz_cell_units, jcz_cell_pos, jcz_cell_band, jcz_cell_bpos,
+        cell_row, cell_col, cell_box, cell_boxpos, cell_unit_bits,
+        peers, peer_lo, peer_hi, units, line_seg, box_row_seg, box_col_seg
+    }
+}
+
+priv struct JczState {
+    poss: [u32; 32]
+    dirty: u32
+    unsolved: [u32; 4]
+    pairs: [u32; 4]
+}
+
+@inline
+priv fn jcz_blank() -> JczState {
+    let all27: u32 = 0x07ffffffu32
+    let poss = [all27; 32]
+    let unsolved = [all27, all27, all27, 0u32]
+    let pairs = [0u32; 4]
+    JczState { poss, dirty: 0u32, unsolved, pairs }
+}
+
+@overflow(wrap)
+@inline
+priv fn jcz_shrink_band(t: Tables, m: u32) -> u64 {
+    let r0 = t.jcz_minirow_occ[m.to_u64() & 511u64].to_u64()
+    let r1 = t.jcz_minirow_occ[(m >> 9u32).to_u64() & 511u64].to_u64()
+    let r2 = t.jcz_minirow_occ[(m >> 18u32).to_u64() & 511u64].to_u64()
+    (r0 | (r1 << 3u64) | (r2 << 6u64)) & 511u64
+}
+
+@overflow(wrap)
+@inline
+priv fn jcz_update_subband(t: Tables, mut st: JczState, sb: u64) -> (bool, u32) {
+    let sbm = sb & 31u64
+    let m0 = st.poss[sbm]
+    let s = jcz_shrink_band(t, m0) & 511u64
+    let cf = t.jcz_closed_forced[s]
+    let allowed = cf.to_u32()
+    if allowed == 0u32 {
+        return (false, 0u32)
+    }
+    let m = m0 & allowed
+
+    let cols = ((m | (m >> 9u32) | (m >> 18u32)) & 0x1ffu32).to_u64() & 511u64
+    let nc = t.jcz_neigh_col[cols]
+    let ok = nc.to_u32()
+    let np = t.jcz_neigh_pair[sbm].to_u64()
+    let n1 = np & 31u64
+    let n2 = (np >> 8u64) & 31u64
+    let o1 = st.poss[n1]
+    let o2 = st.poss[n2]
+    let w1 = o1 & ok
+    let w2 = o2 & ok
+    st.poss[n1] = w1
+    st.poss[n2] = w2
+    let d1 = if w1 != o1 { 1u32 << n1.to_u32() } else { 0u32 }
+    let d2 = if w2 != o2 { 1u32 << n2.to_u32() } else { 0u32 }
+    let dirty = d1 | d2
+
+    let solved_mr = ((cf & nc) >> 32u64) & 511u64
+    if solved_mr == 0u64 {
+        st.poss[sbm] = m
+        return (true, dirty)
+    }
+
+    let solved = t.jcz_expand[solved_mr] & m
+    let keep = ~solved
+    let band = if sbm < 9u64 { 0u64 } else if sbm < 18u64 { 1u64 } else { 2u64 }
+    let base = band * 9u64
+    st.unsolved[band] = st.unsolved[band] & keep
+
+    let v = std.simd.u32x8.load_slice(st.poss, base)
+    let nv = v & std.simd.u32x8.splat(keep)
+    std.simd.u32x8.store_slice(nv, mut st.poss, base)
+    let m8 = std.simd.boolx8.bitmask(nv != v)
+    let v8 = st.poss[base + 8u64]
+    let nv8 = v8 & keep
+    st.poss[base + 8u64] = nv8
+    let sw = m8 | (if nv8 != v8 { 256u32 } else { 0u32 })
+
+    st.poss[sbm] = m
+    (true, dirty | ((sw << base.to_u32()) & (~(1u32 << sbm.to_u32()))))
+}
+
+@overflow(wrap)
+@inline
+priv fn jcz_update_all(t: Tables, mut st: JczState, init_dirty: u32) -> bool {
+    let pending = init_dirty
+    loop {
+        let batch = pending
+        if batch == 0u32 {
+            return true
+        }
+        pending = 0u32
+        while batch != 0u32 {
+            let sb = batch.trailing_zeros().to_u64() & 31u64
+            batch = batch & (batch - 1u32)
+            pending = pending & (~(1u32 << sb.to_u32()))
+            let (ok, d) = jcz_update_subband(t, mut st, sb)
+            if !ok { return false }
+            pending = pending | d
+        }
+    }
+    true
+}
+
+@inline
+priv fn jcz_is_solved(st: JczState) -> bool {
+    (st.unsolved[0u64] | st.unsolved[1u64] | st.unsolved[2u64]) == 0u32
+}
+
+@overflow(wrap)
+@inline
+priv fn jcz_naked_singles(t: Tables, mut st: JczState) -> (bool, u32) {
+    let all27: u32 = 0x07ffffffu32
+    let new_dirty: u32 = 0u32
+    let zero = std.simd.u32x8.splat(0u32)
+    for band in 0u64..3u64 {
+        let un = st.unsolved[band]
+        if un == 0u32 {
+            st.pairs[band] = 0u32
+            continue
+        }
+        let base = band * 9u64
+        // 1964 Wallace-tree Carry-Save Adder (CSA) vertical popcount across 9 digit masks:
+        // Three parallel 3-input full adders -> 9-cycle critical path, peak 7 live regs (zero spills).
+        let a0 = st.poss[base]
+        let b0 = st.poss[base + 1u64]
+        let x0 = a0 ^ b0
+        let c0 = st.poss[base + 2u64]
+        let s0 = x0 ^ c0
+        let k0 = (a0 & b0) | (c0 & x0)
+
+        let a1 = st.poss[base + 3u64]
+        let b1 = st.poss[base + 4u64]
+        let x1 = a1 ^ b1
+        let c1m = st.poss[base + 5u64]
+        let s1 = x1 ^ c1m
+        let k1 = (a1 & b1) | (c1m & x1)
+
+        let a2 = st.poss[base + 6u64]
+        let b2 = st.poss[base + 7u64]
+        let x2 = a2 ^ b2
+        let c2m = st.poss[base + 8u64]
+        let s2 = x2 ^ c2m
+        let k2 = (a2 & b2) | (c2m & x2)
+
+        let xs = s0 ^ s1
+        let sum_lo = xs ^ s2
+        let c_lo = (s0 & s1) | (s2 & xs)
+
+        let k01 = k0 | k1
+        let k23 = k2 | c_lo
+        let ge2 = k01 | k23
+        if (sum_lo | ge2) != all27 {
+            return (false, 0u32)
+        }
+        let ge4 = (k0 & k1) | (k2 & c_lo) | (k01 & k23)
+        st.pairs[band] = (~sum_lo) & (ge2 ^ ge4)
+        let singles = (~ge2) & un
+        if singles == 0u32 { continue }
+
+        let v = std.simd.u32x8.load_slice(st.poss, base)
+        while singles != 0u32 {
+            let pos = singles.trailing_zeros().to_u64() & 31u64
+            let bit = 1u32 << pos.to_u32()
+            singles = singles & (singles - 1u32)
+            let m8 = std.simd.boolx8.bitmask((v & std.simd.u32x8.splat(bit)) != zero)
+            let d = (m8 | 256u32).trailing_zeros().to_u64() & 15u64
+            let sb = (base + d) & 31u64
+            let cur = st.poss[sb]
+            if (cur & bit) == 0u32 { return (false, 0u32) }
+            st.poss[sb] = cur & t.jcz_same_band_ok[pos]
+            new_dirty = new_dirty | (1u32 << sb.to_u32())
+        }
+    }
+    (true, new_dirty)
+}
+
+priv fn jcz_full_update(t: Tables, mut st: JczState) -> bool {
+    let pending = st.dirty
+    st.dirty = 0u32
+    loop {
+        if !jcz_update_all(t, mut st, pending) { return false }
+        if jcz_is_solved(st) { return true }
+        let (ok, nd) = jcz_naked_singles(t, mut st)
+        if !ok { return false }
+        if nd == 0u32 { return true }
+        pending = nd
+    }
+    true
+}
+
+@overflow(wrap)
+@inline
+priv fn jcz_build_state(
+    t: Tables,
+    unit_mask: [u32; 16],
+    clue_bits: [u32; 32],
+    clue_cells: [u32; 4]
+) -> JczState {
+    let all27: u32 = 0x07ffffffu32
+    let poss = [0u32; 32]
+    for d in 0u64..9u64 {
+        let um = unit_mask[d]
+        let cs = um >> 18u32
+        let colspread = cs | (cs << 9u32) | (cs << 18u32)
+        for b in 0u64..3u64 {
+            let sel = ((um >> (6u64 * b).to_u32()) & 63u32).to_u64() & 63u64
+            let elim = t.jcz_rowbox[sel] | colspread
+            let sb = (b * 9u64 + d) & 31u64
+            poss[sb] = (all27 & (~elim) & (~clue_cells[b])) | clue_bits[sb]
+        }
+    }
+    JczState {
+        poss
+        dirty: 0x07ffffffu32
+        unsolved: [all27 & (~clue_cells[0u64]), all27 & (~clue_cells[1u64]), all27 & (~clue_cells[2u64]), 0u32]
+        pairs: [0u32; 4]
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn jcz_clue_cells_from_bits(clue_bits: [u32; 32]) -> [u32; 4] {
+    let clue_cells = [0u32; 4]
+    for b in 0u64..3u64 {
+        let base = b * 9u64
+        let cc: u32 = 0u32
+        for d in 0u64..9u64 {
+            cc = cc | clue_bits[(base + d) & 31u64]
+        }
+        clue_cells[b] = cc
+    }
+    clue_cells
+}
+
+@overflow(wrap)
+priv fn jcz_init_from_grid(t: Tables, grid: [u8; 81]) -> (bool, JczState) {
+    let unit_mask = [0u32; 16]
+    let clue_bits = [0u32; 32]
+    let n_clues: u32 = 0u32
+
+    let a = std.simd.u8x32.load_slice(grid, 0u64)
+    let b = std.simd.u8x32.load_slice(grid, 32u64)
+    let c = std.simd.u8x32.load_slice(grid, 49u64)
+    let ma = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(a, 1u8, 9u8))
+    let mb = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(b, 1u8, 9u8))
+    let mc = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(c, 1u8, 9u8))
+    let mlo = ma.to_u64() | (mb.to_u64() << 32u64)
+    let mhi = (mc >> 15u32) & 0x1ffffu32
+    n_clues = mlo.popcount().to_u32() + mhi.popcount()
+
+    while mlo != 0u64 {
+        let i = mlo.trailing_zeros() & 63u64
+        mlo = mlo & (mlo - 1u64)
+        let d = (grid[i] - 1u8).to_u64() & 15u64
+        unit_mask[d] = unit_mask[d] | t.jcz_cell_units[i]
+        let slot = (t.jcz_cell_band[i].to_u64() * 9u64 + d) & 31u64
+        clue_bits[slot] = clue_bits[slot] | t.jcz_cell_pos[i]
+    }
+    while mhi != 0u32 {
+        let off = mhi.trailing_zeros().to_u64()
+        mhi = mhi & (mhi - 1u32)
+        let i = 64u64 + off
+        if i < 81u64 {
+            let d = (grid[i] - 1u8).to_u64() & 15u64
+            unit_mask[d] = unit_mask[d] | t.jcz_cell_units[i]
+            let slot = (t.jcz_cell_band[i].to_u64() * 9u64 + d) & 31u64
+            clue_bits[slot] = clue_bits[slot] | t.jcz_cell_pos[i]
+        }
+    }
+
+    let unit_bits: u32 = 0u32
+    for d in 0u64..9u64 {
+        unit_bits = unit_bits + unit_mask[d].popcount()
+    }
+    if unit_bits != 3u32 * n_clues {
+        return (false, jcz_blank())
+    }
+
+    let clue_cells = jcz_clue_cells_from_bits(clue_bits)
+    (true, jcz_build_state(t, unit_mask, clue_bits, clue_cells))
+}
+
+@overflow(wrap)
+priv fn jcz_init_subset(t: Tables, grid: [u8; 81], pos: [u8; 128], start: u64, end: u64) -> JczState {
+    let unit_mask = [0u32; 16]
+    let clue_bits = [0u32; 32]
+
+    for k in start..end {
+        let i = pos[k & 127u64].to_u64()
+        if i >= 81u64 { continue }
+        let v = grid[i]
+        if v >= 1u8 && v <= 9u8 {
+            let d = (v - 1u8).to_u64() & 15u64
+            unit_mask[d] = unit_mask[d] | t.jcz_cell_units[i]
+            let slot = (t.jcz_cell_band[i].to_u64() * 9u64 + d) & 31u64
+            clue_bits[slot] = clue_bits[slot] | t.jcz_cell_pos[i]
+        }
+    }
+
+    let clue_cells = jcz_clue_cells_from_bits(clue_bits)
+    jcz_build_state(t, unit_mask, clue_bits, clue_cells)
+}
+
+@overflow(wrap)
+priv fn jcz_apply_subset_onto(t: Tables, mut st: JczState, grid: [u8; 81], pos: [u8; 128], start: u64, end: u64) -> bool {
+    let d_mask = st.dirty
+    for k in start..end {
+        let i = pos[k & 127u64].to_u64()
+        if i >= 81u64 { continue }
+        let v = grid[i]
+        if v >= 1u8 && v <= 9u8 {
+            let band = t.jcz_cell_band[i].to_u64() & 3u64
+            let bit = t.jcz_cell_pos[i]
+            if (st.unsolved[band] & bit) != 0u32 {
+                let bpos = t.jcz_cell_bpos[i].to_u64() & 31u64
+                let sb = (band * 9u64 + (v - 1u8).to_u64()) & 31u64
+                st.poss[sb] = st.poss[sb] & t.jcz_same_band_ok[bpos]
+                d_mask = d_mask | (1u32 << sb.to_u32())
+            }
+        }
+    }
+    st.dirty = d_mask
+    if d_mask == 0u32 { return true }
+    jcz_full_update(t, mut st)
+}
+
+@overflow(wrap)
+@inline
+priv fn jcz_cell_cands(st: JczState, band: u64, bit: u32) -> u32 {
+    let base = if band == 0u64 { 0u64 } else if band == 1u64 { 9u64 } else { 18u64 }
+    let v = std.simd.u32x8.load_slice(st.poss, base)
+    let bvec = std.simd.u32x8.splat(bit)
+    let zero = std.simd.u32x8.splat(0u32)
+    let m8 = std.simd.boolx8.bitmask((v & bvec) != zero)
+    let m9 = if (st.poss[base + 8u64] & bit) != 0u32 { 256u32 } else { 0u32 }
+    m8 | m9
+}
+
+@overflow(wrap)
+priv fn jcz_count_rec(t: Tables, mut st: JczState, limit: u32) -> u32 {
+    if jcz_is_solved(st) { return 1u32 }
+
+    for band in 0u64..3u64 {
+        let pr = st.pairs[band]
+        if pr == 0u32 { continue }
+        let bpos = pr.trailing_zeros().to_u64() & 31u64
+        let bit = 1u32 << bpos.to_u32()
+        let base = band * 9u64
+        let cands = jcz_cell_cands(st, band, bit)
+        if cands == 0u32 { return 0u32 }
+        let d1 = cands.trailing_zeros().to_u64() & 15u64
+        let sb1 = (base + d1) & 31u64
+        let total: u32 = 0u32
+        let next = st.clone()
+        next.poss[sb1] = next.poss[sb1] & t.jcz_same_band_ok[bpos]
+        next.dirty = next.dirty | (1u32 << sb1.to_u32())
+        if jcz_full_update(t, mut next) {
+            total = total + jcz_count_rec(t, mut next, limit - total)
+            if total >= limit { return total }
+        }
+        let rem = cands & (cands - 1u32)
+        if rem == 0u32 { return total }
+        let d2 = rem.trailing_zeros().to_u64() & 15u64
+        let sb2 = (base + d2) & 31u64
+        st.poss[sb1] = st.poss[sb1] & (~bit)
+        st.poss[sb2] = st.poss[sb2] & t.jcz_same_band_ok[bpos]
+        st.dirty = st.dirty | (1u32 << sb1.to_u32()) | (1u32 << sb2.to_u32())
+        if jcz_full_update(t, mut st) {
+            total = total + jcz_count_rec(t, mut st, limit - total)
+        }
+        return total
+    }
+
+    let best_band: u64 = 3u64
+    let best_pos: u64 = 0u64
+    let best_cands: u32 = 0u32
+    let best_cnt: u32 = 10u32
+    for band in 0u64..3u64 {
+        let u = st.unsolved[band]
+        if u == 0u32 { continue }
+        let bpos = u.trailing_zeros().to_u64() & 31u64
+        let bit = 1u32 << bpos.to_u32()
+        let cands = jcz_cell_cands(st, band, bit)
+        let cnt = cands.popcount()
+        if cnt < best_cnt {
+            best_cnt = cnt
+            best_band = band
+            best_pos = bpos
+            best_cands = cands
+            if cnt <= 3u32 { break }
+        }
+    }
+    if best_band >= 3u64 { return 1u32 }
+
+    let bit = 1u32 << best_pos.to_u32()
+    let base = best_band * 9u64
+    let total: u32 = 0u32
+    let rem = best_cands
+    while rem != 0u32 {
+        let d = rem.trailing_zeros().to_u64() & 15u64
+        rem = rem & (rem - 1u32)
+        let sb = (base + d) & 31u64
+        if rem == 0u32 {
+            st.poss[sb] = st.poss[sb] & t.jcz_same_band_ok[best_pos]
+            st.dirty = st.dirty | (1u32 << sb.to_u32())
+            if jcz_full_update(t, mut st) {
+                total = total + jcz_count_rec(t, mut st, limit - total)
+            }
+            return total
+        }
+        let next = st.clone()
+        next.poss[sb] = next.poss[sb] & t.jcz_same_band_ok[best_pos]
+        next.dirty = next.dirty | (1u32 << sb.to_u32())
+        if jcz_full_update(t, mut next) {
+            total = total + jcz_count_rec(t, mut next, limit - total)
+            if total >= limit { return total }
+        }
+        st.poss[sb] = st.poss[sb] & (~bit)
+        st.dirty = st.dirty | (1u32 << sb.to_u32())
+    }
+    total
+}
+
+// Guided 1-solution finder: tries full[c] FIRST at bivalue cells because
+// alternative solutions agree with `full` on ~85% of all cells.
+@overflow(wrap)
+priv fn jcz_find_alt_guided(t: Tables, mut st: JczState, full: [u8; 81]) -> bool {
+    if jcz_is_solved(st) { return true }
+
+    for band in 0u64..3u64 {
+        let pr = st.pairs[band]
+        if pr == 0u32 { continue }
+        let bpos = pr.trailing_zeros().to_u64() & 31u64
+        let bit = 1u32 << bpos.to_u32()
+        let base = band * 9u64
+        let cands = jcz_cell_cands(st, band, bit)
+        if cands == 0u32 { return false }
+        let cell = band * 27u64 + bpos
+        let fd = if cell < 81u64 { (full[cell] - 1u8).to_u64() } else { 9u64 }
+        let fbit = if fd < 9u64 { 1u32 << fd.to_u32() } else { 0u32 }
+        let d1: u64 = 0u64
+        let rem: u32 = 0u32
+        if (cands & fbit) != 0u32 {
+            d1 = fd
+            rem = cands ^ fbit
+        } else {
+            d1 = cands.trailing_zeros().to_u64() & 15u64
+            rem = cands & (cands - 1u32)
+        }
+        let sb1 = (base + d1) & 31u64
+        let next = st.clone()
+        next.poss[sb1] = next.poss[sb1] & t.jcz_same_band_ok[bpos]
+        next.dirty = next.dirty | (1u32 << sb1.to_u32())
+        if jcz_full_update(t, mut next) && jcz_find_alt_guided(t, mut next, full) {
+            st = move next
+            return true
+        }
+        if rem == 0u32 { return false }
+        let d2 = rem.trailing_zeros().to_u64() & 15u64
+        let sb2 = (base + d2) & 31u64
+        st.poss[sb1] = st.poss[sb1] & (~bit)
+        st.poss[sb2] = st.poss[sb2] & t.jcz_same_band_ok[bpos]
+        st.dirty = st.dirty | (1u32 << sb1.to_u32()) | (1u32 << sb2.to_u32())
+        return jcz_full_update(t, mut st) && jcz_find_alt_guided(t, mut st, full)
+    }
+
+    let best_band: u64 = 3u64
+    let best_pos: u64 = 0u64
+    let best_cands: u32 = 0u32
+    let best_cnt: u32 = 10u32
+    for band in 0u64..3u64 {
+        let u = st.unsolved[band]
+        if u == 0u32 { continue }
+        let bpos = u.trailing_zeros().to_u64() & 31u64
+        let bit = 1u32 << bpos.to_u32()
+        let cands = jcz_cell_cands(st, band, bit)
+        let cnt = cands.popcount()
+        if cnt < best_cnt {
+            best_cnt = cnt
+            best_band = band
+            best_pos = bpos
+            best_cands = cands
+            if cnt <= 3u32 { break }
+        }
+    }
+    if best_band >= 3u64 { return true }
+
+    let bit = 1u32 << best_pos.to_u32()
+    let base = best_band * 9u64
+    let rem = best_cands
+    let cell = best_band * 27u64 + best_pos
+    let fd = if cell < 81u64 { (full[cell] - 1u8).to_u64() } else { 9u64 }
+    let fbit = if fd < 9u64 { 1u32 << fd.to_u32() } else { 0u32 }
+    if (rem & fbit) != 0u32 {
+        rem = rem ^ fbit
+        let fsb = (base + fd) & 31u64
+        let next = st.clone()
+        next.poss[fsb] = next.poss[fsb] & t.jcz_same_band_ok[best_pos]
+        next.dirty = next.dirty | (1u32 << fsb.to_u32())
+        if jcz_full_update(t, mut next) && jcz_find_alt_guided(t, mut next, full) {
+            st = move next
+            return true
+        }
+        st.poss[fsb] = st.poss[fsb] & (~bit)
+        st.dirty = st.dirty | (1u32 << fsb.to_u32())
+    }
+    while rem != 0u32 {
+        let d = rem.trailing_zeros().to_u64() & 15u64
+        rem = rem & (rem - 1u32)
+        let sb = (base + d) & 31u64
+        if rem == 0u32 {
+            st.poss[sb] = st.poss[sb] & t.jcz_same_band_ok[best_pos]
+            st.dirty = st.dirty | (1u32 << sb.to_u32())
+            return jcz_full_update(t, mut st) && jcz_find_alt_guided(t, mut st, full)
+        }
+        let next = st.clone()
+        next.poss[sb] = next.poss[sb] & t.jcz_same_band_ok[best_pos]
+        next.dirty = next.dirty | (1u32 << sb.to_u32())
+        if jcz_full_update(t, mut next) && jcz_find_alt_guided(t, mut next, full) {
+            st = move next
+            return true
+        }
+        st.poss[sb] = st.poss[sb] & (~bit)
+        st.dirty = st.dirty | (1u32 << sb.to_u32())
+    }
+    false
+}
+
+// Known-solution exclusion check for binary search: returns true iff `st` has ANY solution != `full`.
+// On `true`, `st` holds the solved alternative grid so caller can harvest its UA diff mask!
+@overflow(wrap)
+priv fn jcz_has_alt_fast(t: Tables, mut st: JczState, full: [u8; 81]) -> bool {
+    while !jcz_is_solved(st) {
+        let best_band: u64 = 3u64
+        let best_pos: u64 = 0u64
+        let best_cands: u32 = 0u32
+        for band in 0u64..3u64 {
+            let pr = st.pairs[band]
+            if pr != 0u32 {
+                best_band = band
+                best_pos = pr.trailing_zeros().to_u64() & 31u64
+                best_cands = jcz_cell_cands(st, band, 1u32 << best_pos.to_u32())
+                break
+            }
+        }
+        if best_band >= 3u64 {
+            let best_cnt: u32 = 10u32
+            for band in 0u64..3u64 {
+                let u = st.unsolved[band]
+                if u == 0u32 { continue }
+                let bpos = u.trailing_zeros().to_u64() & 31u64
+                let cands = jcz_cell_cands(st, band, 1u32 << bpos.to_u32())
+                let cnt = cands.popcount()
+                if cnt < best_cnt {
+                    best_cnt = cnt
+                    best_band = band
+                    best_pos = bpos
+                    best_cands = cands
+                    if cnt <= 3u32 { break }
+                }
+            }
+        }
+        if best_band >= 3u64 { return false }
+
+        let cell = best_band * 27u64 + best_pos
+        if cell >= 81u64 { return false }
+        let orig_d = (full[cell] - 1u8).to_u64()
+        let bit = 1u32 << best_pos.to_u32()
+        let base = best_band * 9u64
+        let alts = best_cands & (~(1u32 << orig_d.to_u32()))
+
+        while alts != 0u32 {
+            let d = alts.trailing_zeros().to_u64() & 15u64
+            alts = alts & (alts - 1u32)
+            let sb = (base + d) & 31u64
+            let next = st.clone()
+            next.poss[sb] = next.poss[sb] & t.jcz_same_band_ok[best_pos]
+            next.dirty = next.dirty | (1u32 << sb.to_u32())
+            if jcz_full_update(t, mut next) && jcz_find_alt_guided(t, mut next, full) {
+                st = move next
+                return true
+            }
+            st.poss[sb] = st.poss[sb] & (~bit)
+            st.dirty = st.dirty | (1u32 << sb.to_u32())
+        }
+
+        let orig_sb = (base + orig_d) & 31u64
+        st.poss[orig_sb] = st.poss[orig_sb] & t.jcz_same_band_ok[best_pos]
+        st.dirty = st.dirty | (1u32 << orig_sb.to_u32())
+        if !jcz_full_update(t, mut st) { return false }
+    }
+    false
+}
+
+@overflow(wrap)
+@inline
+priv fn jcz_harvest_witness(st: JczState, full_poss: [u32; 32], rank: [u8; 128], mut ua: UaPool) -> u64 {
+    let all27: u32 = 0x07ffffffu32
+    let same0: u32 = 0u32
+    let same1: u32 = 0u32
+    let same2: u32 = 0u32
+    for d in 0u64..9u64 {
+        same0 = same0 | (st.poss[d] & full_poss[d])
+        same1 = same1 | (st.poss[9u64 + d] & full_poss[9u64 + d])
+        same2 = same2 | (st.poss[18u64 + d] & full_poss[18u64 + d])
+    }
+    let diff0 = all27 ^ same0
+    let diff1 = all27 ^ same1
+    let diff2 = all27 ^ same2
+    let ulo = diff0.to_u64() | (diff1.to_u64() << 27u64) | (diff2.to_u64() << 54u64)
+    let uhi = (diff2.to_u64() >> 10u64) & 0x1ffffu64
+    ua_add(mut ua, ulo, uhi)
+    let mr: u64 = 0u64
+    let ml = ulo
+    while ml != 0u64 {
+        let c = ml.trailing_zeros() & 127u64
+        ml = ml & (ml - 1u64)
+        let rk = rank[c].to_u64()
+        if rk > mr { mr = rk }
+    }
+    let mh = uhi
+    while mh != 0u64 {
+        let c = (64u64 + mh.trailing_zeros()) & 127u64
+        mh = mh & (mh - 1u64)
+        let rk = rank[c].to_u64()
+        if rk > mr { mr = rk }
+    }
+    mr
+}
+
+pub fn is_unique(t: Tables, puzzle: [u8; 81]) -> bool {
+    let (ok, st) = jcz_init_from_grid(t, puzzle)
+    if !ok { return false }
+    if !jcz_full_update(t, mut st) { return false }
+    jcz_count_rec(t, mut st, 2u32) == 1u32
+}
+
+// ==================== Lightweight 18-pair UA4/6/8 Pool ====================
+
+priv struct UaPool {
+    ua_lo: [u64; 64]
+    ua_hi: [u64; 64]
+    cell_ua: [u64; 128]
+    count: u64
+}
+
+@overflow(wrap)
+@inline
+priv fn ua_add(mut pool: UaPool, lo: u64, hi: u64) {
+    if pool.count >= 64u64 { return }
+    let idx = pool.count & 63u64
+    pool.ua_lo[idx] = lo
+    pool.ua_hi[idx] = hi
+    pool.count = pool.count + 1u64
+}
+
+@overflow(wrap)
+priv fn ua_finalize(mut pool: UaPool, alive_lo: u64, alive_hi: u64, kept_lo: u64, kept_hi: u64) -> (u64, u64) {
+    let klo = kept_lo
+    let khi = kept_hi
+    let cnt = pool.count
+    // Pass 1: find all UAs reduced to a single alive cell -> permanently kept!
+    for u in 0u64..cnt {
+        let ui = u & 63u64
+        let rlo = pool.ua_lo[ui] & alive_lo
+        let rhi = pool.ua_hi[ui] & alive_hi
+        if rlo.popcount() + rhi.popcount() == 1u64 {
+            klo = klo | rlo
+            khi = khi | rhi
+        }
+    }
+    // Pass 2: drop all UAs hit by any kept cell; compact & index remaining UAs on alive cells only
+    let w: u64 = 0u64
+    for u in 0u64..cnt {
+        let ui = u & 63u64
+        let ulo = pool.ua_lo[ui]
+        let uhi = pool.ua_hi[ui]
+        if ((ulo & klo) | (uhi & khi)) != 0u64 { continue }
+        let rlo = ulo & alive_lo
+        let rhi = uhi & alive_hi
+        let wi = w & 63u64
+        pool.ua_lo[wi] = rlo
+        pool.ua_hi[wi] = rhi
+        let ubit = 1u64 << wi
+        let ml = rlo
+        while ml != 0u64 {
+            let c = ml.trailing_zeros() & 127u64
+            ml = ml & (ml - 1u64)
+            pool.cell_ua[c] = pool.cell_ua[c] | ubit
+        }
+        let mh = rhi
+        while mh != 0u64 {
+            let c = (64u64 + mh.trailing_zeros()) & 127u64
+            mh = mh & (mh - 1u64)
+            pool.cell_ua[c] = pool.cell_ua[c] | ubit
+        }
+        w = w + 1u64
+    }
+    pool.count = w
+    (klo, khi)
+}
+
+@overflow(wrap)
+@inline
+priv fn ua_breaks_any_for_cell(pool: UaPool, cell: u64, without_lo: u64, without_hi: u64) -> bool {
+    let m = pool.cell_ua[cell & 127u64]
+    while m != 0u64 {
+        let u = m.trailing_zeros() & 63u64
+        m = m & (m - 1u64)
+        if ((pool.ua_lo[u] & without_lo) | (pool.ua_hi[u] & without_hi)) == 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn build_ua_pool(full: [u8; 81], rank: [u8; 128]) -> (UaPool, u64) {
+    let pool = UaPool {
+        ua_lo: [0u64; 64]
+        ua_hi: [0u64; 64]
+        cell_ua: [0u64; 128]
+        count: 0u64
+    }
+    // 16 clues (81 - 65) is mathematically impossible to be unique (McGuire et al.),
+    // so hi <= 64 guarantees pos[lo+1..81) is always non-unique and pos[lo] is essential.
+    let min_max_rank: u64 = 64u64
+    let pair_a = [0u64, 0u64, 1u64]
+    let pair_b = [1u64, 2u64, 2u64]
+
+    for band in 0u64..3u64 {
+        let rb = band * 3u64
+        for pi in 0u64..3u64 {
+            let r1 = rb + pair_a[pi]
+            let r2 = rb + pair_b[pi]
+            let col_of_d = [0u8; 16]
+            for c in 0u64..9u64 {
+                let d = (full[r1 * 9u64 + c] - 1u8).to_u64() & 15u64
+                col_of_d[d] = c.to_u8()
+            }
+            let vis: u16 = 0u16
+            for sc in 0u64..9u64 {
+                let sbit = 1u16 << sc.to_u16()
+                if (vis & sbit) != 0u16 { continue }
+                let cur = sc
+                let lo: u64 = 0u64
+                let hi: u64 = 0u64
+                let clen: u64 = 0u64
+                let mr: u64 = 0u64
+                loop {
+                    if cur >= 9u64 { break }
+                    vis = vis | (1u16 << cur.to_u16())
+                    let c1 = r1 * 9u64 + cur
+                    let c2 = r2 * 9u64 + cur
+                    if c1 < 64u64 { lo = lo | (1u64 << c1) } else { hi = hi | (1u64 << (c1 - 64u64)) }
+                    if c2 < 64u64 { lo = lo | (1u64 << c2) } else { hi = hi | (1u64 << (c2 - 64u64)) }
+                    let rk1 = rank[c1 & 127u64].to_u64()
+                    let rk2 = rank[c2 & 127u64].to_u64()
+                    if rk1 > mr { mr = rk1 }
+                    if rk2 > mr { mr = rk2 }
+                    clen = clen + 1u64
+                    let d2 = (full[c2] - 1u8).to_u64() & 15u64
+                    cur = col_of_d[d2].to_u64()
+                    if cur == sc || clen >= 9u64 { break }
+                }
+                if mr < min_max_rank { min_max_rank = mr }
+                if clen <= 4u64 {
+                    ua_add(mut pool, lo, hi)
+                }
+            }
+        }
+    }
+
+    for stack in 0u64..3u64 {
+        let cb = stack * 3u64
+        for pi in 0u64..3u64 {
+            let c1 = cb + pair_a[pi]
+            let c2 = cb + pair_b[pi]
+            let row_of_d = [0u8; 16]
+            for r in 0u64..9u64 {
+                let d = (full[r * 9u64 + c1] - 1u8).to_u64() & 15u64
+                row_of_d[d] = r.to_u8()
+            }
+            let vis: u16 = 0u16
+            for sr in 0u64..9u64 {
+                let sbit = 1u16 << sr.to_u16()
+                if (vis & sbit) != 0u16 { continue }
+                let cur = sr
+                let lo: u64 = 0u64
+                let hi: u64 = 0u64
+                let clen: u64 = 0u64
+                let mr: u64 = 0u64
+                loop {
+                    if cur >= 9u64 { break }
+                    vis = vis | (1u16 << cur.to_u16())
+                    let i1 = cur * 9u64 + c1
+                    let i2 = cur * 9u64 + c2
+                    if i1 < 64u64 { lo = lo | (1u64 << i1) } else { hi = hi | (1u64 << (i1 - 64u64)) }
+                    if i2 < 64u64 { lo = lo | (1u64 << i2) } else { hi = hi | (1u64 << (i2 - 64u64)) }
+                    let rk1 = rank[i1 & 127u64].to_u64()
+                    let rk2 = rank[i2 & 127u64].to_u64()
+                    if rk1 > mr { mr = rk1 }
+                    if rk2 > mr { mr = rk2 }
+                    clen = clen + 1u64
+                    let d2 = (full[i2] - 1u8).to_u64() & 15u64
+                    cur = row_of_d[d2].to_u64()
+                    if cur == sr || clen >= 9u64 { break }
+                }
+                if mr < min_max_rank { min_max_rank = mr }
+                if clen <= 4u64 {
+                    ua_add(mut pool, lo, hi)
+                }
+            }
+        }
+    }
+
+    (pool, min_max_rank)
+}
+
+@overflow(wrap)
+priv fn jcz_fill_rand(t: Tables, mut st: JczState, mut rng: Rng) -> bool {
+    if jcz_is_solved(st) { return true }
+
+    let best_band: u64 = 3u64
+    let best_pos: u64 = 0u64
+    let best_cands: u32 = 0u32
+    for band in 0u64..3u64 {
+        let pr = st.pairs[band]
+        if pr != 0u32 {
+            best_band = band
+            best_pos = pr.trailing_zeros().to_u64() & 31u64
+            best_cands = jcz_cell_cands(st, band, 1u32 << best_pos.to_u32())
+            break
+        }
+    }
+    if best_band >= 3u64 {
+        let best_cnt: u32 = 10u32
+        for band in 0u64..3u64 {
+            let u = st.unsolved[band]
+            if u == 0u32 { continue }
+            let bpos = u.trailing_zeros().to_u64() & 31u64
+            let cands = jcz_cell_cands(st, band, 1u32 << bpos.to_u32())
+            let cnt = cands.popcount()
+            if cnt < best_cnt {
+                best_cnt = cnt
+                best_band = band
+                best_pos = bpos
+                best_cands = cands
+                if cnt <= 3u32 { break }
+            }
+        }
+    }
+    if best_band >= 3u64 { return true }
+
+    let base = best_band * 9u64
+    let digs = [0u8; 16]
+    let n: u64 = 0u64
+    let rem = best_cands
+    while rem != 0u32 {
+        let d = rem.trailing_zeros().to_u64() & 15u64
+        rem = rem & (rem - 1u32)
+        digs[n & 15u64] = d.to_u8()
+        n = n + 1u64
+    }
+    let k = n
+    while k > 1u64 {
+        k = k - 1u64
+        let j = rng.next_bound(k + 1u64)
+        let tmp = digs[k & 15u64]
+        digs[k & 15u64] = digs[j & 15u64]
+        digs[j & 15u64] = tmp
+    }
+    for i in 0u64..n {
+        let d = digs[i & 15u64].to_u64()
+        let sb = (base + d) & 31u64
+        let next = st.clone()
+        next.poss[sb] = next.poss[sb] & t.jcz_same_band_ok[best_pos]
+        next.dirty = next.dirty | (1u32 << sb.to_u32())
+        if jcz_full_update(t, mut next) && jcz_fill_rand(t, mut next, mut rng) {
+            st = move next
+            return true
+        }
+    }
+    false
+}
+
+// Direct 3-diagonal-box JCZ init: skips 81-byte scan and duplicate checks!
+@overflow(wrap)
+pub fn generate_full(t: Tables, mut rng: Rng) -> [u8; 81] {
+    let unit_mask = [0u32; 16]
+    let clue_bits = [0u32; 32]
+    let diag_cells: [[u8; 9]; 3] = [
+        [0u8, 1u8, 2u8, 9u8, 10u8, 11u8, 18u8, 19u8, 20u8],
+        [30u8, 31u8, 32u8, 39u8, 40u8, 41u8, 48u8, 49u8, 50u8],
+        [60u8, 61u8, 62u8, 69u8, 70u8, 71u8, 78u8, 79u8, 80u8]
+    ]
+    for di in 0u64..3u64 {
+        let perm = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let k: u64 = 9u64
+        while k > 1u64 {
+            k = k - 1u64
+            let j = rng.next_bound(k + 1u64) & 15u64
+            let tmp = perm[k & 15u64]
+            perm[k & 15u64] = perm[j]
+            perm[j] = tmp
+        }
+        let b_base = di * 9u64
+        for idx in 0u64..9u64 {
+            let cell = diag_cells[di][idx].to_u64() & 127u64
+            let d = perm[idx].to_u64() & 15u64
+            unit_mask[d] = unit_mask[d] | t.jcz_cell_units[cell]
+            let slot = (b_base + d) & 31u64
+            clue_bits[slot] = clue_bits[slot] | t.jcz_cell_pos[cell]
+        }
+    }
+    let cc0: u32 = 0x001c0e07u32 // box 0 inside band 0
+    let cc1: u32 = 0x00e07038u32 // box 4 inside band 1
+    let cc2: u32 = 0x070381c0u32 // box 8 inside band 2
+    let clue_cells = [cc0, cc1, cc2, 0u32]
+    let st = jcz_build_state(t, unit_mask, clue_bits, clue_cells)
+    let _ = jcz_full_update(t, mut st)
+    let _ = jcz_fill_rand(t, mut st, mut rng)
+
+    let full = [0u8; 81]
+    for band in 0u64..3u64 {
+        let base_sb = band * 9u64
+        let base_cell = band * 27u64
+        for d in 0u64..9u64 {
+            let m = st.poss[(base_sb + d) & 31u64]
+            let dig = (d + 1u64).to_u8()
+            while m != 0u32 {
+                let p = m.trailing_zeros().to_u64()
+                m = m & (m - 1u32)
+                let cell = base_cell + p
+                if cell < 81u64 {
+                    full[cell] = dig
+                }
+            }
+        }
+    }
+    full
+}
+
+@overflow(wrap)
+priv fn minimize_range(
+    t: Tables,
+    mut base: JczState,
+    mut puzzle: [u8; 81],
+    mut alive_lo: u64,
+    mut alive_hi: u64,
+    mut pos: [u8; 128],
+    full: [u8; 81],
+    ua: UaPool,
+    l: u64,
+    r: u64,
+    mut clues: u64
+) {
+    if l >= r { return }
+    if jcz_is_solved(base) {
+        for k in l..r {
+            let c = pos[k & 127u64].to_u64()
+            if c < 81u64 {
+                puzzle[c] = 0u8
+                if c < 64u64 {
+                    alive_lo = alive_lo & (~(1u64 << c))
+                } else {
+                    alive_hi = alive_hi & (~(1u64 << (c - 64u64)))
+                }
+                clues = clues - 1u64
+            }
+        }
+        return
+    }
+    if l + 1u64 == r {
+        let cell = pos[l & 127u64].to_u64()
+        if cell >= 81u64 { return }
+        let band = t.jcz_cell_band[cell].to_u64() & 3u64
+        let bit = t.jcz_cell_pos[cell]
+        if (base.unsolved[band] & bit) == 0u32 {
+            puzzle[cell] = 0u8
+            if cell < 64u64 {
+                alive_lo = alive_lo & (~(1u64 << cell))
+            } else {
+                alive_hi = alive_hi & (~(1u64 << (cell - 64u64)))
+            }
+            clues = clues - 1u64
+            return
+        }
+
+        let wlo = if cell < 64u64 { alive_lo & (~(1u64 << cell)) } else { alive_lo }
+        let whi = if cell < 64u64 { alive_hi } else { alive_hi & (~(1u64 << (cell - 64u64))) }
+        if ua_breaks_any_for_cell(ua, cell, wlo, whi) {
+            return
+        }
+
+        let orig_d = (puzzle[cell] - 1u8).to_u64()
+        let sb = (band * 9u64 + orig_d) & 31u64
+        base.poss[sb] = base.poss[sb] & (~bit)
+        base.dirty = base.dirty | (1u32 << sb.to_u32())
+        let alt_found = jcz_full_update(t, mut base) && jcz_find_alt_guided(t, mut base, full)
+        if !alt_found {
+            puzzle[cell] = 0u8
+            alive_lo = wlo
+            alive_hi = whi
+            clues = clues - 1u64
+        }
+        return
+    }
+
+    // Full-range permutation-preserving fixpoint compaction:
+    // Drops every forced cell and commits every newly-exposed sole-clue UA cell in [l..r)
+    // before cloning `base` or recursing, while preserving pos[l..r) as a permutation.
+    let nl = l
+    loop {
+        let added = false
+        let dropped = false
+        let i = nl
+        while i < r {
+            let cell = pos[i & 127u64].to_u64()
+            if cell >= 81u64 {
+                let tmp = pos[nl & 127u64]
+                pos[nl & 127u64] = pos[i & 127u64]
+                pos[i & 127u64] = tmp
+                nl = nl + 1u64
+                i = i + 1u64
+                continue
+            }
+            let band = t.jcz_cell_band[cell].to_u64() & 3u64
+            let bit = t.jcz_cell_pos[cell]
+            if (base.unsolved[band] & bit) == 0u32 {
+                puzzle[cell] = 0u8
+                if cell < 64u64 { alive_lo = alive_lo & (~(1u64 << cell)) } else { alive_hi = alive_hi & (~(1u64 << (cell - 64u64))) }
+                clues = clues - 1u64
+                dropped = true
+                let tmp = pos[nl & 127u64]
+                pos[nl & 127u64] = pos[i & 127u64]
+                pos[i & 127u64] = tmp
+                nl = nl + 1u64
+                i = i + 1u64
+                continue
+            }
+            let wlo = if cell < 64u64 { alive_lo & (~(1u64 << cell)) } else { alive_lo }
+            let whi = if cell < 64u64 { alive_hi } else { alive_hi & (~(1u64 << (cell - 64u64))) }
+            if ua_breaks_any_for_cell(ua, cell, wlo, whi) {
+                let d = (full[cell] - 1u8).to_u64()
+                let bpos = t.jcz_cell_bpos[cell].to_u64() & 31u64
+                let sb = (band * 9u64 + d) & 31u64
+                base.poss[sb] = base.poss[sb] & t.jcz_same_band_ok[bpos]
+                base.dirty = base.dirty | (1u32 << sb.to_u32())
+                added = true
+                let tmp = pos[nl & 127u64]
+                pos[nl & 127u64] = pos[i & 127u64]
+                pos[i & 127u64] = tmp
+                nl = nl + 1u64
+                i = i + 1u64
+                continue
+            }
+            i = i + 1u64
+        }
+        if added {
+            let _ = jcz_full_update(t, mut base)
+            if jcz_is_solved(base) {
+                for k in nl..r {
+                    let c = pos[k & 127u64].to_u64()
+                    if c < 81u64 {
+                        puzzle[c] = 0u8
+                        if c < 64u64 { alive_lo = alive_lo & (~(1u64 << c)) } else { alive_hi = alive_hi & (~(1u64 << (c - 64u64))) }
+                        clues = clues - 1u64
+                    }
+                }
+                return
+            }
+            if nl >= r { return }
+            continue
+        }
+        if !dropped || nl >= r { break }
+    }
+    if nl >= r { return }
+    if nl + 1u64 == r {
+        minimize_range(t, mut base, mut puzzle, mut alive_lo, mut alive_hi, mut pos, full, ua, nl, r, mut clues)
+        return
+    }
+
+    let mid = (nl + r) / 2u64
+
+    let left_base = base.clone()
+    let _ = jcz_apply_subset_onto(t, mut left_base, puzzle, pos, mid, r)
+    let before_clues = clues
+    minimize_range(t, mut left_base, mut puzzle, mut alive_lo, mut alive_hi, mut pos, full, ua, nl, mid, mut clues)
+
+    if before_clues - clues < mid - nl {
+        let _ = jcz_apply_subset_onto(t, mut base, puzzle, pos, nl, mid)
+    }
+    minimize_range(t, mut base, mut puzzle, mut alive_lo, mut alive_hi, mut pos, full, ua, mid, r, mut clues)
+}
+
+@overflow(wrap)
+pub fn create_minimal_puzzle(t: Tables, full: [u8; 81], mut rng: Rng) -> ([u8; 81], u64) {
+    let puzzle = full
+    let pos = [0u8; 128]
+    let rank = [0u8; 128]
+    for i in 0u64..81u64 { pos[i] = i.to_u8() }
+    let k: u64 = 81u64
+    while k > 1u64 {
+        k = k - 1u64
+        let j = rng.next_bound(k + 1u64) & 127u64
+        let tmp = pos[k]
+        pos[k] = pos[j]
+        pos[j] = tmp
+    }
+    for i in 0u64..81u64 {
+        rank[pos[i].to_u64() & 127u64] = i.to_u8()
+    }
+
+    let (ua, init_hi) = build_ua_pool(full, rank)
+
+    let full_poss = [0u32; 32]
+    for i in 0u64..81u64 {
+        let d = (full[i] - 1u8).to_u64() & 15u64
+        let slot = (t.jcz_cell_band[i].to_u64() * 9u64 + d) & 31u64
+        full_poss[slot] = full_poss[slot] | t.jcz_cell_pos[i]
+    }
+
+    // Smart first probe around empirical median lo (~34) + dynamic witness UA harvest + hi = max_rank(D) jump
+    let lo: u64 = 0u64
+    let hi: u64 = init_hi
+    if hi > 34u64 {
+        let st0 = jcz_init_subset(t, full, pos, 34u64, 81u64)
+        if jcz_full_update(t, mut st0) && !jcz_has_alt_fast(t, mut st0, full) {
+            lo = 34u64
+        } else {
+            let mr = jcz_harvest_witness(st0, full_poss, rank, mut ua)
+            hi = if mr < 34u64 { mr } else { 33u64 }
+        }
+    }
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        let st = jcz_init_subset(t, full, pos, mid, 81u64)
+        if jcz_full_update(t, mut st) && !jcz_has_alt_fast(t, mut st, full) {
+            lo = mid
+        } else {
+            let mr = jcz_harvest_witness(st, full_poss, rank, mut ua)
+            hi = if mr < mid { mr } else { mid - 1u64 }
+        }
+    }
+
+    let alive_lo: u64 = 0xffffffffffffffffu64
+    let alive_hi: u64 = 0x1ffffu64
+    let clues = 81u64 - lo
+    for i in 0u64..lo {
+        let c = pos[i & 127u64].to_u64()
+        if c < 81u64 {
+            puzzle[c] = 0u8
+            if c < 64u64 {
+                alive_lo = alive_lo & (~(1u64 << c))
+            } else {
+                alive_hi = alive_hi & (~(1u64 << (c - 64u64)))
+            }
+        }
+    }
+
+    let base = jcz_blank()
+    let active = [0u8; 128]
+    let n_active: u64 = 0u64
+
+    let kept_lo: u64 = 0u64
+    let kept_hi: u64 = 0u64
+    let lo_cell = pos[lo & 127u64].to_u64()
+    if lo_cell < 81u64 {
+        if lo_cell < 64u64 {
+            kept_lo = 1u64 << lo_cell
+        } else {
+            kept_hi = 1u64 << (lo_cell - 64u64)
+        }
+    }
+    let (klo, khi) = ua_finalize(mut ua, alive_lo, alive_hi, kept_lo, kept_hi)
+
+    let ml = klo
+    while ml != 0u64 {
+        let cell = ml.trailing_zeros() & 127u64
+        ml = ml & (ml - 1u64)
+        if cell < 81u64 {
+            let d = (full[cell] - 1u8).to_u64()
+            let band = t.jcz_cell_band[cell].to_u64() & 3u64
+            let bpos = t.jcz_cell_bpos[cell].to_u64() & 31u64
+            let sb = (band * 9u64 + d) & 31u64
+            base.poss[sb] = base.poss[sb] & t.jcz_same_band_ok[bpos]
+            base.dirty = base.dirty | (1u32 << sb.to_u32())
+        }
+    }
+    let mh = khi
+    while mh != 0u64 {
+        let cell = (64u64 + mh.trailing_zeros()) & 127u64
+        mh = mh & (mh - 1u64)
+        if cell < 81u64 {
+            let d = (full[cell] - 1u8).to_u64()
+            let band = t.jcz_cell_band[cell].to_u64() & 3u64
+            let bpos = t.jcz_cell_bpos[cell].to_u64() & 31u64
+            let sb = (band * 9u64 + d) & 31u64
+            base.poss[sb] = base.poss[sb] & t.jcz_same_band_ok[bpos]
+            base.dirty = base.dirty | (1u32 << sb.to_u32())
+        }
+    }
+
+    for idx in (lo + 1u64)..81u64 {
+        let cell = pos[idx & 127u64].to_u64()
+        if cell >= 81u64 { continue }
+        let is_kept = if cell < 64u64 { (klo & (1u64 << cell)) != 0u64 } else { (khi & (1u64 << (cell - 64u64))) != 0u64 }
+        if !is_kept {
+            active[n_active & 127u64] = cell.to_u8()
+            n_active = n_active + 1u64
+        }
+    }
+    let _ = jcz_full_update(t, mut base)
+
+    if n_active > 0u64 {
+        minimize_range(t, mut base, mut puzzle, mut alive_lo, mut alive_hi, mut active, full, ua, 0u64, n_active, mut clues)
+    }
+    (puzzle, clues)
+}

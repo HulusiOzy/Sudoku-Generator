@@ -1,0 +1,2092 @@
+namespace sudoku
+
+// SudokuWiki Alternating Inference Chains Family (IDs 29..33):
+//   29: Inference Chains (Standard AIC — Type 1, Type 2, Same-Cell)
+//   30: AIC with Groups (Grouped AIC with Box-Line Group Nodes)
+//   31: AIC with ALSs (ALS-AIC / ALS-XY-Chains)
+//   32: AIC with URs (Unique Rectangle Strong Links + UR Type 1/4)
+//   33: AIC with Exotic Links (Empty Rectangle, 1-Fin X-Wing, Almost-Y-Wing)
+
+// ==================== Strategy 29: Inference Chains (Standard AIC) ====================
+
+@overflow(wrap)
+@inline
+priv fn aic_has_strong(t: Tables, s: SolverState, c: u64, d: u64) -> bool {
+    let cm = c & 127u64
+    if s.cands[cm].popcount() == 2u16 { return true }
+    let r = t.cell_row[cm].to_u64()
+    if s.unit_dig[(r * 9u64 + d) & 255u64].popcount() == 2u16 { return true }
+    let col = t.cell_col[cm].to_u64()
+    if s.unit_dig[((9u64 + col) * 9u64 + d) & 255u64].popcount() == 2u16 { return true }
+    let bx = t.cell_box[cm].to_u64()
+    s.unit_dig[((18u64 + bx) * 9u64 + d) & 255u64].popcount() == 2u16
+}
+
+@overflow(wrap)
+@inline
+priv fn aic_deduce_true(
+    t: Tables,
+    mut s: SolverState,
+    dig_lo: [u64; 16],
+    dig_hi: [u64; 16],
+    c1: u64,
+    d1: u64,
+    c2: u64,
+    d2: u64
+) -> bool {
+    let c1m = c1 & 127u64
+    let c2m = c2 & 127u64
+    if c2m == c1m {
+        if d2 == d1 {
+            let mask = (~(1u16 << d1.to_u16())) & 0x1ffu16
+            if elim_mask(t, mut s, c1m, mask) { return true }
+            let elo = t.peer_lo[c1m] & dig_lo[d1 & 15u64]
+            let ehi = t.peer_hi[c1m] & dig_hi[d1 & 15u64]
+            if (elo | ehi) != 0u64 {
+                return elim_digit_in_bits(t, mut s, elo, ehi, d1)
+            }
+            return false
+        }
+        let keep = (1u16 << d1.to_u16()) | (1u16 << d2.to_u16())
+        return elim_mask(t, mut s, c1m, (~keep) & 0x1ffu16)
+    }
+    if d2 == d1 {
+        let d1m = d1 & 15u64
+        let elo = t.peer_lo[c1m] & t.peer_lo[c2m] & dig_lo[d1m]
+        let ehi = t.peer_hi[c1m] & t.peer_hi[c2m] & dig_hi[d1m]
+        if (elo | ehi) == 0u64 { return false }
+        return elim_digit_in_bits(t, mut s, elo, ehi, d1)
+    }
+    if cells_see(t, c1m, c2m) {
+        let e1 = elim_digit(t, mut s, c1m, d2)
+        let e2 = elim_digit(t, mut s, c2m, d1)
+        if e1 || e2 { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+@inline
+priv fn aic_visit_true(
+    t: Tables,
+    mut s: SolverState,
+    dig_lo: [u64; 16],
+    dig_hi: [u64; 16],
+    c1: u64,
+    d1: u64,
+    c2: u64,
+    d2: u64,
+    mut vis_t_lo: [u64; 16],
+    mut vis_t_hi: [u64; 16],
+    mut queue: [u16; 2048],
+    mut qt: u64
+) -> bool {
+    let dm = d2 & 15u64
+    let is_new = if c2 < 64u64 {
+        let bit = 1u64 << c2
+        if (vis_t_lo[dm] & bit) == 0u64 {
+            vis_t_lo[dm] = vis_t_lo[dm] | bit
+            true
+        } else { false }
+    } else {
+        let bit = 1u64 << (c2 - 64u64)
+        if (vis_t_hi[dm] & bit) == 0u64 {
+            vis_t_hi[dm] = vis_t_hi[dm] | bit
+            true
+        } else { false }
+    }
+    if is_new {
+        if aic_deduce_true(t, mut s, dig_lo, dig_hi, c1, d1, c2, d2) {
+            return true
+        }
+        queue[qt & 2047u64] = ((c2 << 5u64) | (d2 << 1u64) | 1u64).to_u16()
+        qt = qt + 1u64
+    }
+    false
+}
+
+@overflow(wrap)
+@inline
+priv fn aic_expand_strong(
+    t: Tables,
+    mut s: SolverState,
+    dig_lo: [u64; 16],
+    dig_hi: [u64; 16],
+    c1: u64,
+    d1: u64,
+    c: u64,
+    d: u64,
+    mut vis_t_lo: [u64; 16],
+    mut vis_t_hi: [u64; 16],
+    mut queue: [u16; 2048],
+    mut qt: u64
+) -> bool {
+    let cm = c & 127u64
+    let cell_m = s.cands[cm]
+    if cell_m.popcount() == 2u16 {
+        let d2 = (cell_m ^ (1u16 << d.to_u16())).trailing_zeros().to_u64()
+        if d2 < 9u64 {
+            if aic_visit_true(t, mut s, dig_lo, dig_hi, c1, d1, cm, d2, mut vis_t_lo, mut vis_t_hi, mut queue, mut qt) {
+                return true
+            }
+        }
+    }
+
+    let r = t.cell_row[cm].to_u64()
+    let col = t.cell_col[cm].to_u64()
+    let bx = t.cell_box[cm].to_u64()
+
+    let rm = s.unit_dig[(r * 9u64 + d) & 255u64]
+    if rm.popcount() == 2u16 {
+        let col2 = (rm ^ (1u16 << col.to_u16())).trailing_zeros().to_u64()
+        if col2 < 9u64 {
+            if aic_visit_true(t, mut s, dig_lo, dig_hi, c1, d1, r * 9u64 + col2, d, mut vis_t_lo, mut vis_t_hi, mut queue, mut qt) {
+                return true
+            }
+        }
+    }
+
+    let colm = s.unit_dig[((9u64 + col) * 9u64 + d) & 255u64]
+    if colm.popcount() == 2u16 {
+        let r2 = (colm ^ (1u16 << r.to_u16())).trailing_zeros().to_u64()
+        if r2 < 9u64 {
+            if aic_visit_true(t, mut s, dig_lo, dig_hi, c1, d1, r2 * 9u64 + col, d, mut vis_t_lo, mut vis_t_hi, mut queue, mut qt) {
+                return true
+            }
+        }
+    }
+
+    let bm = s.unit_dig[((18u64 + bx) * 9u64 + d) & 255u64]
+    if bm.popcount() == 2u16 {
+        let bp = t.cell_boxpos[cm].to_u64()
+        let bp2 = (bm ^ (1u16 << bp.to_u16())).trailing_zeros().to_u64()
+        if bp2 < 9u64 {
+            let c2 = t.units[(18u64 + bx) & 31u64][bp2].to_u64() & 127u64
+            if aic_visit_true(t, mut s, dig_lo, dig_hi, c1, d1, c2, d, mut vis_t_lo, mut vis_t_hi, mut queue, mut qt) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+@inline
+priv fn aic_expand_weak(
+    t: Tables,
+    strong_mask: [u16; 128],
+    sdig_lo: [u64; 16],
+    sdig_hi: [u64; 16],
+    c: u64,
+    d: u64,
+    mut vis_f_lo: [u64; 16],
+    mut vis_f_hi: [u64; 16],
+    mut queue: [u16; 2048],
+    mut qt: u64
+) {
+    let cm = c & 127u64
+    let dm = d & 15u64
+    let rem = strong_mask[cm] & (~(1u16 << d.to_u16()))
+    if c < 64u64 {
+        let cbit = 1u64 << c
+        while rem != 0u16 {
+            let d2 = rem.trailing_zeros().to_u64() & 15u64
+            rem = rem & (rem - 1u16)
+            if (vis_f_lo[d2] & cbit) == 0u64 {
+                vis_f_lo[d2] = vis_f_lo[d2] | cbit
+                queue[qt & 2047u64] = ((cm << 5u64) | (d2 << 1u64)).to_u16()
+                qt = qt + 1u64
+            }
+        }
+    } else {
+        let cbit = 1u64 << (c - 64u64)
+        while rem != 0u16 {
+            let d2 = rem.trailing_zeros().to_u64() & 15u64
+            rem = rem & (rem - 1u16)
+            if (vis_f_hi[d2] & cbit) == 0u64 {
+                vis_f_hi[d2] = vis_f_hi[d2] | cbit
+                queue[qt & 2047u64] = ((cm << 5u64) | (d2 << 1u64)).to_u16()
+                qt = qt + 1u64
+            }
+        }
+    }
+
+    let plo = t.peer_lo[cm] & sdig_lo[dm] & (~vis_f_lo[dm])
+    vis_f_lo[dm] = vis_f_lo[dm] | plo
+    while plo != 0u64 {
+        let c2 = plo.trailing_zeros()
+        plo = plo & (plo - 1u64)
+        queue[qt & 2047u64] = ((c2 << 5u64) | (dm << 1u64)).to_u16()
+        qt = qt + 1u64
+    }
+    let phi = t.peer_hi[cm] & sdig_hi[dm] & (~vis_f_hi[dm])
+    vis_f_hi[dm] = vis_f_hi[dm] | phi
+    while phi != 0u64 {
+        let c2 = 64u64 + phi.trailing_zeros()
+        phi = phi & (phi - 1u64)
+        queue[qt & 2047u64] = ((c2 << 5u64) | (dm << 1u64)).to_u16()
+        qt = qt + 1u64
+    }
+}
+
+@overflow(wrap)
+fn step_aic(t: Tables, mut s: SolverState) -> bool {
+    let dig_lo = [0u64; 16]
+    let dig_hi = [0u64; 16]
+    let sdig_lo = [0u64; 16]
+    let sdig_hi = [0u64; 16]
+    let strong_mask = [0u16; 128]
+
+    for c in 0u64..81u64 {
+        let m = s.cands[c]
+        if m == 0u16 { continue }
+        let mm = m
+        let sm: u16 = 0u16
+        if c < 64u64 {
+            let bit = 1u64 << c
+            while mm != 0u16 {
+                let d = mm.trailing_zeros().to_u64() & 15u64
+                mm = mm & (mm - 1u16)
+                dig_lo[d] = dig_lo[d] | bit
+                if aic_has_strong(t, s, c, d) {
+                    sm = sm | (1u16 << d.to_u16())
+                    sdig_lo[d] = sdig_lo[d] | bit
+                }
+            }
+        } else {
+            let bit = 1u64 << (c - 64u64)
+            while mm != 0u16 {
+                let d = mm.trailing_zeros().to_u64() & 15u64
+                mm = mm & (mm - 1u16)
+                dig_hi[d] = dig_hi[d] | bit
+                if aic_has_strong(t, s, c, d) {
+                    sm = sm | (1u16 << d.to_u16())
+                    sdig_hi[d] = sdig_hi[d] | bit
+                }
+            }
+        }
+        strong_mask[c] = sm
+    }
+
+    let queue = [0u16; 2048]
+
+    for c1 in 0u64..81u64 {
+        let mm1 = strong_mask[c1]
+        while mm1 != 0u16 {
+            let d1 = mm1.trailing_zeros().to_u64() & 15u64
+            mm1 = mm1 & (mm1 - 1u16)
+
+            let vis_f_lo = [0u64; 16]
+            let vis_f_hi = [0u64; 16]
+            let vis_t_lo = [0u64; 16]
+            let vis_t_hi = [0u64; 16]
+            if c1 < 64u64 {
+                vis_f_lo[d1] = 1u64 << c1
+            } else {
+                vis_f_hi[d1] = 1u64 << (c1 - 64u64)
+            }
+            queue[0u64] = ((c1 << 5u64) | (d1 << 1u64)).to_u16()
+            let qh: u64 = 0u64
+            let qt: u64 = 1u64
+
+            while qh < qt {
+                let cur = queue[qh & 2047u64].to_u64()
+                qh = qh + 1u64
+                let truth = cur & 1u64
+                let d = (cur >> 1u64) & 15u64
+                let c = (cur >> 5u64) & 127u64
+
+                if truth == 0u64 {
+                    if aic_expand_strong(t, mut s, dig_lo, dig_hi, c1, d1, c, d, mut vis_t_lo, mut vis_t_hi, mut queue, mut qt) {
+                        return true
+                    }
+                } else {
+                    aic_expand_weak(t, strong_mask, sdig_lo, sdig_hi, c, d, mut vis_f_lo, mut vis_f_hi, mut queue, mut qt)
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 30: AIC with Groups ====================
+
+@overflow(wrap)
+@inline
+priv fn gaic_bit_set(lo: u64, hi: u64, c: u64) -> bool {
+    if c < 64u64 {
+        (lo & (1u64 << c)) != 0u64
+    } else {
+        (hi & (1u64 << (c - 64u64))) != 0u64
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn gaic_add_directed(
+    mut s_deg: [u8; 1024],
+    mut s_adj: [[u16; 16]; 1024],
+    u: u64,
+    v: u64,
+) {
+    let um = u & 1023u64
+    let deg = s_deg[um].to_u64()
+    if deg >= 16u64 { return }
+    let v16 = v.to_u16()
+    let dup = for k in 0u64..deg {
+        if s_adj[um][k & 15u64] == v16 { break true }
+    } else { false }
+    if !dup {
+        s_adj[um][deg & 15u64] = v16
+        s_deg[um] = (deg + 1u64).to_u8()
+    }
+}
+
+@inline
+priv fn gaic_add_strong(
+    mut s_deg: [u8; 1024],
+    mut s_adj: [[u16; 16]; 1024],
+    a: u64,
+    b: u64,
+) {
+    if a == b { return }
+    gaic_add_directed(mut s_deg, mut s_adj, a, b)
+    gaic_add_directed(mut s_deg, mut s_adj, b, a)
+}
+
+@overflow(wrap)
+@inline
+priv fn gaic_group_masks(t: Tables, bx: u64, sub: u16) -> (u64, u64, u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let plo = ~0u64
+    let phi = 0x1ffffu64
+    let bxm = (18u64 + bx) & 31u64
+    let m = sub
+    while m != 0u16 {
+        let bp = m.trailing_zeros().to_u64()
+        m = m & (m - 1u16)
+        if bp < 9u64 {
+            let c = t.units[bxm][bp].to_u64() & 127u64
+            if c < 64u64 {
+                lo = lo | (1u64 << c)
+            } else {
+                hi = hi | (1u64 << (c - 64u64))
+            }
+            plo = plo & t.peer_lo[c]
+            phi = phi & t.peer_hi[c]
+        }
+    }
+    (lo, hi, plo, phi)
+}
+
+@overflow(wrap)
+@inline
+priv fn gaic_check_deduction(
+    t: Tables,
+    mut s: SolverState,
+    cand_lo: [u64; 16],
+    cand_hi: [u64; 16],
+    um_in: u64,
+    vm_in: u64,
+    n_lo: [u64; 1024],
+    n_hi: [u64; 1024],
+    p_lo: [u64; 1024],
+    p_hi: [u64; 1024],
+    n_dig: [u8; 1024],
+    n_cell: [u8; 1024],
+) -> bool {
+    let um = um_in & 1023u64
+    let vm = vm_in & 1023u64
+    let du = n_dig[um].to_u64() & 15u64
+    let dv = n_dig[vm].to_u64() & 15u64
+    let cu = n_cell[um]
+    let cv = n_cell[vm]
+
+    if du == dv {
+        if um == vm {
+            if cu < 81u8 {
+                let keep = 1u16 << du.to_u16()
+                if elim_mask(t, mut s, cu.to_u64(), (~keep) & 0x1ffu16) {
+                    return true
+                }
+            }
+            let elo = p_lo[um] & cand_lo[du]
+            let ehi = p_hi[um] & cand_hi[du]
+            if (elo | ehi) != 0u64 {
+                if elim_digit_in_bits(t, mut s, elo, ehi, du) {
+                    return true
+                }
+            }
+            return false
+        }
+        let elo = p_lo[um] & p_lo[vm] & cand_lo[du] & (~(n_lo[um] | n_lo[vm]))
+        let ehi = p_hi[um] & p_hi[vm] & cand_hi[du] & (~(n_hi[um] | n_hi[vm]))
+        if (elo | ehi) != 0u64 {
+            if elim_digit_in_bits(t, mut s, elo, ehi, du) {
+                return true
+            }
+        }
+        return false
+    }
+
+    if cu < 81u8 && cv < 81u8 {
+        if cu == cv {
+            let keep = (1u16 << du.to_u16()) | (1u16 << dv.to_u16())
+            return elim_mask(t, mut s, cu.to_u64(), (~keep) & 0x1ffu16)
+        }
+        if cells_see(t, cu.to_u64(), cv.to_u64()) {
+            let changed = false
+            if elim_digit(t, mut s, cu.to_u64(), dv) { changed = true }
+            if elim_digit(t, mut s, cv.to_u64(), du) { changed = true }
+            return changed
+        }
+        return false
+    }
+    if cu < 81u8 && cv == 255u8 {
+        if gaic_bit_set(p_lo[vm], p_hi[vm], cu.to_u64()) {
+            return elim_digit(t, mut s, cu.to_u64(), dv)
+        }
+        return false
+    }
+    if cv < 81u8 && cu == 255u8 {
+        if gaic_bit_set(p_lo[um], p_hi[um], cv.to_u64()) {
+            return elim_digit(t, mut s, cv.to_u64(), du)
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+fn step_aic_groups(t: Tables, mut s: SolverState) -> bool {
+    let dig_start = [0u16; 16]
+    let dig_end = [0u16; 16]
+    let cand_lo = [0u64; 16]
+    let cand_hi = [0u64; 16]
+    let n_lo = [0u64; 1024]
+    let n_hi = [0u64; 1024]
+    let p_lo = [0u64; 1024]
+    let p_hi = [0u64; 1024]
+    let n_dig = [0u8; 1024]
+    let n_cell = [0u8; 1024]
+    let cand_node = [0xffffu16; 1024]
+    let n_nodes: u64 = 0u64
+    let group_count: u64 = 0u64
+
+    let s_deg = [0u8; 1024]
+    let s_adj = [[0u16; 16]; 1024]
+
+    for d in 0u64..9u64 {
+        let dm = d & 15u64
+        let dbit = 1u16 << d.to_u16()
+        dig_start[dm] = n_nodes.to_u16()
+
+        let u_nodes = [[0u16; 32]; 32]
+        let u_cnt = [0u8; 32]
+        let u_lo_arr = [0u64; 32]
+        let u_hi_arr = [0u64; 32]
+        let clo_d: u64 = 0u64
+        let chi_d: u64 = 0u64
+
+        for c in 0u64..81u64 {
+            let cm = c & 127u64
+            if (s.cands[cm] & dbit) != 0u16 && n_nodes < 1024u64 {
+                let idx = n_nodes & 1023u64
+                let clo = if c < 64u64 { 1u64 << c } else { 0u64 }
+                let chi = if c >= 64u64 { 1u64 << (c - 64u64) } else { 0u64 }
+                n_lo[idx] = clo
+                n_hi[idx] = chi
+                p_lo[idx] = t.peer_lo[cm]
+                p_hi[idx] = t.peer_hi[cm]
+                n_dig[idx] = d.to_u8()
+                n_cell[idx] = c.to_u8()
+                cand_node[(c * 9u64 + d) & 1023u64] = n_nodes.to_u16()
+                clo_d = clo_d | clo
+                chi_d = chi_d | chi
+
+                let ur = t.cell_row[cm].to_u64() & 31u64
+                let uc = (9u64 + t.cell_col[cm].to_u64()) & 31u64
+                let ub = (18u64 + t.cell_box[cm].to_u64()) & 31u64
+                u_lo_arr[ur] = u_lo_arr[ur] | clo; u_hi_arr[ur] = u_hi_arr[ur] | chi
+                u_lo_arr[uc] = u_lo_arr[uc] | clo; u_hi_arr[uc] = u_hi_arr[uc] | chi
+                u_lo_arr[ub] = u_lo_arr[ub] | clo; u_hi_arr[ub] = u_hi_arr[ub] | chi
+
+                let cr = u_cnt[ur].to_u64()
+                if cr < 32u64 { u_nodes[ur][cr & 31u64] = n_nodes.to_u16(); u_cnt[ur] = (cr + 1u64).to_u8() }
+                let cc = u_cnt[uc].to_u64()
+                if cc < 32u64 { u_nodes[uc][cc & 31u64] = n_nodes.to_u16(); u_cnt[uc] = (cc + 1u64).to_u8() }
+                let cb = u_cnt[ub].to_u64()
+                if cb < 32u64 { u_nodes[ub][cb & 31u64] = n_nodes.to_u16(); u_cnt[ub] = (cb + 1u64).to_u8() }
+
+                n_nodes = n_nodes + 1u64
+            }
+        }
+        cand_lo[dm] = clo_d
+        cand_hi[dm] = chi_d
+
+        for bx in 0u64..9u64 {
+            let bm = s.unit_dig[((18u64 + bx) * 9u64 + d) & 255u64]
+            if bm.popcount() < 2u16 { continue }
+            let br = (bx / 3u64) * 3u64
+            let bc = (bx % 3u64) * 3u64
+            let ub = (18u64 + bx) & 31u64
+            for axis in 0u64..2u64 {
+                for seg in 0u64..3u64 {
+                    let mask = if axis == 0u64 {
+                        0x7u16 << (seg * 3u64).to_u16()
+                    } else {
+                        0x49u16 << seg.to_u16()
+                    }
+                    let sub = bm & mask
+                    if sub.popcount() >= 2u16 && n_nodes < 1024u64 {
+                        let (lo, hi, plo, phi) = gaic_group_masks(t, bx, sub)
+                        let idx = n_nodes & 1023u64
+                        n_lo[idx] = lo
+                        n_hi[idx] = hi
+                        p_lo[idx] = plo
+                        p_hi[idx] = phi
+                        n_dig[idx] = d.to_u8()
+                        n_cell[idx] = 255u8
+
+                        let ul = (if axis == 0u64 { br + seg } else { 9u64 + bc + seg }) & 31u64
+                        let cl = u_cnt[ul].to_u64()
+                        if cl < 32u64 { u_nodes[ul][cl & 31u64] = n_nodes.to_u16(); u_cnt[ul] = (cl + 1u64).to_u8() }
+                        let cb = u_cnt[ub].to_u64()
+                        if cb < 32u64 { u_nodes[ub][cb & 31u64] = n_nodes.to_u16(); u_cnt[ub] = (cb + 1u64).to_u8() }
+
+                        n_nodes = n_nodes + 1u64
+                        group_count = group_count + 1u64
+                    }
+                }
+            }
+        }
+
+        dig_end[dm] = n_nodes.to_u16()
+
+        // Build per-digit unit strong links immediately from pre-bucketed u_nodes
+        for u in 0u64..27u64 {
+            let um = u & 31u64
+            let ucnt = u_cnt[um].to_u64()
+            if ucnt < 2u64 { continue }
+            let u_lo = u_lo_arr[um]
+            let u_hi = u_hi_arr[um]
+            for a in 0u64..(ucnt - 1u64) {
+                let v1 = u_nodes[um][a & 31u64].to_u64() & 1023u64
+                let n1_lo = n_lo[v1]
+                let n1_hi = n_hi[v1]
+                for b in (a + 1u64)..ucnt {
+                    let v2 = u_nodes[um][b & 31u64].to_u64() & 1023u64
+                    if ((n1_lo & n_lo[v2]) | (n1_hi & n_hi[v2])) == 0u64 {
+                        if (n1_lo | n_lo[v2]) == u_lo && (n1_hi | n_hi[v2]) == u_hi {
+                            gaic_add_strong(mut s_deg, mut s_adj, v1, v2)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if group_count == 0u64 { return false }
+
+    for c in 0u64..81u64 {
+        let cm = s.cands[c & 127u64]
+        if cm.popcount() == 2u16 {
+            let d0 = cm.trailing_zeros().to_u64()
+            let d1 = (cm & (cm - 1u16)).trailing_zeros().to_u64()
+            let n0 = cand_node[(c * 9u64 + d0) & 1023u64].to_u64()
+            let n1 = cand_node[(c * 9u64 + d1) & 1023u64].to_u64()
+            if n0 < n_nodes && n1 < n_nodes {
+                gaic_add_strong(mut s_deg, mut s_adj, n0, n1)
+            }
+        }
+    }
+
+    // Precompute CSR weak-link adjacency list ONLY among strong-linked nodes (s_deg > 0)
+    let w_off = [0u32; 1024]
+    let w_end = [0u32; 1024]
+    let w_adj = Vec.with_capacity<u16>(4096u64)
+    let dig_strong = [0u16; 1024]
+    let ds_off = [0u16; 16]
+    let ds_end = [0u16; 16]
+    let ds_tot: u64 = 0u64
+    for d in 0u64..9u64 {
+        let dm = d & 15u64
+        ds_off[dm] = ds_tot.to_u16()
+        let ds = dig_start[dm].to_u64()
+        let de = dig_end[dm].to_u64()
+        for v in ds..de {
+            if s_deg[v & 1023u64] != 0u8 {
+                dig_strong[ds_tot & 1023u64] = v.to_u16()
+                ds_tot = ds_tot + 1u64
+            }
+        }
+        ds_end[dm] = ds_tot.to_u16()
+    }
+
+    for u in 0u64..n_nodes {
+        let um = u & 1023u64
+        if s_deg[um] == 0u8 { continue }
+        w_off[um] = w_adj.len().to_u32()
+        let d_cur = n_dig[um].to_u64() & 15u64
+        let c_cur = n_cell[um]
+        if c_cur < 81u8 {
+            let c_u64 = c_cur.to_u64() & 127u64
+            let om = s.cands[c_u64] & (~(1u16 << d_cur.to_u16()))
+            while om != 0u16 {
+                let d2 = om.trailing_zeros().to_u64()
+                om = om & (om - 1u16)
+                let nb = cand_node[(c_u64 * 9u64 + d2) & 1023u64].to_u64()
+                if nb < n_nodes && s_deg[nb & 1023u64] != 0u8 {
+                    w_adj.push(nb.to_u16())
+                }
+            }
+        }
+        let ds = ds_off[d_cur].to_u64()
+        let de = ds_end[d_cur].to_u64()
+        let ulo = n_lo[um]
+        let uhi = n_hi[um]
+        let plo = p_lo[um]
+        let phi = p_hi[um]
+        for idx in ds..de {
+            let vm = dig_strong[idx & 1023u64].to_u64() & 1023u64
+            if vm != um {
+                if ((ulo & n_lo[vm]) | (uhi & n_hi[vm])) == 0u64 {
+                    if ((n_lo[vm] & (~plo)) | (n_hi[vm] & (~phi))) == 0u64 {
+                        w_adj.push(vm.to_u16())
+                    }
+                }
+            }
+        }
+        w_end[um] = w_adj.len().to_u32()
+    }
+
+    let vis_stamp = [0u16; 2048]
+    let queue = [0u16; 2048]
+    let stamp: u16 = 0u16
+
+    for u in 0u64..n_nodes {
+        let um = u & 1023u64
+        if s_deg[um] == 0u8 { continue }
+
+        stamp = stamp + 1u16
+        let qh: u64 = 0u64
+        let qt: u64 = 1u64
+        let start_st = (um << 1u64) & 2047u64
+        vis_stamp[start_st] = stamp
+        queue[0u64] = start_st.to_u16()
+
+        while qh < qt {
+            let cur = queue[qh & 2047u64].to_u64()
+            qh = qh + 1u64
+            let node = (cur >> 1u64) & 1023u64
+            let truth = cur & 1u64
+
+            if truth == 0u64 {
+                let deg = s_deg[node].to_u64()
+                for k in 0u64..deg {
+                    let nb = s_adj[node][k & 15u64].to_u64() & 1023u64
+                    let nst = ((nb << 1u64) | 1u64) & 2047u64
+                    if vis_stamp[nst] != stamp {
+                        vis_stamp[nst] = stamp
+                        if qt < 2048u64 {
+                            queue[qt & 2047u64] = nst.to_u16()
+                            qt = qt + 1u64
+                        }
+                        if gaic_check_deduction(t, mut s, cand_lo, cand_hi, um, nb, n_lo, n_hi, p_lo, p_hi, n_dig, n_cell) {
+                            return true
+                        }
+                    }
+                }
+            } else {
+                let wlen = w_adj.len()
+                let ws = w_off[node].to_u64()
+                let we0 = w_end[node].to_u64()
+                let we = if we0 <= wlen { we0 } else { wlen }
+                for wi in ws..we {
+                    let vm = w_adj[wi].to_u64() & 1023u64
+                    let nst = (vm << 1u64) & 2047u64
+                    if vis_stamp[nst] != stamp {
+                        vis_stamp[nst] = stamp
+                        if qt < 2048u64 {
+                            queue[qt & 2047u64] = nst.to_u16()
+                            qt = qt + 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 31: AIC with ALSs ====================
+
+@overflow(wrap)
+@inline
+priv fn aaic_bit_in(c: u64, lo: u64, hi: u64) -> bool {
+    if c < 64u64 {
+        (lo & (1u64 << c)) != 0u64
+    } else {
+        (hi & (1u64 << (c - 64u64))) != 0u64
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn aaic_get_or_add_node(
+    t: Tables,
+    cand_node: [u16; 1024],
+    mut n_lo: [u64; 1024],
+    mut n_hi: [u64; 1024],
+    mut p_lo: [u64; 1024],
+    mut p_hi: [u64; 1024],
+    mut n_dig: [u8; 1024],
+    mut n_cell: [u8; 1024],
+    n_single: u64,
+    mut n_nodes: u64,
+    lo: u64,
+    hi: u64,
+    dig: u64,
+) -> u16 {
+    if (lo | hi) == 0u64 { return 0xffffu16 }
+    if (lo.popcount() + hi.popcount()) == 1u64 {
+        let c = if lo != 0u64 { lo.trailing_zeros() } else { 64u64 + hi.trailing_zeros() }
+        return cand_node[(c * 9u64 + dig) & 1023u64]
+    }
+    for k in n_single..n_nodes {
+        let km = k & 1023u64
+        if n_dig[km].to_u64() == dig && n_lo[km] == lo && n_hi[km] == hi {
+            return k.to_u16()
+        }
+    }
+    if n_nodes >= 1024u64 { return 0xffffu16 }
+
+    let plo = ~0u64
+    let phi = 0x1ffffu64
+    let mlo = lo
+    while mlo != 0u64 {
+        let c = mlo.trailing_zeros() & 127u64
+        mlo = mlo & (mlo - 1u64)
+        plo = plo & t.peer_lo[c]
+        phi = phi & t.peer_hi[c]
+    }
+    let mhi = hi
+    while mhi != 0u64 {
+        let c = (64u64 + mhi.trailing_zeros()) & 127u64
+        mhi = mhi & (mhi - 1u64)
+        plo = plo & t.peer_lo[c]
+        phi = phi & t.peer_hi[c]
+    }
+
+    let idx = n_nodes & 1023u64
+    n_lo[idx] = lo
+    n_hi[idx] = hi
+    p_lo[idx] = plo
+    p_hi[idx] = phi
+    n_dig[idx] = dig.to_u8()
+    n_cell[idx] = 255u8
+    n_nodes = n_nodes + 1u64
+    idx.to_u16()
+}
+
+@overflow(wrap)
+@inline
+priv fn aaic_add_strong_dir(
+    mut s_deg: [u8; 1024],
+    mut s_adj: [[u16; 16]; 1024],
+    a: u16,
+    b: u16,
+) {
+    let am = a.to_u64() & 1023u64
+    let deg = s_deg[am].to_u64()
+    for k in 0u64..deg {
+        if s_adj[am][k & 15u64] == b { return }
+    }
+    if deg < 16u64 {
+        s_adj[am][deg & 15u64] = b
+        s_deg[am] = (deg + 1u64).to_u8()
+    }
+}
+
+@inline
+priv fn aaic_add_strong(
+    mut s_deg: [u8; 1024],
+    mut s_adj: [[u16; 16]; 1024],
+    u: u16,
+    v: u16,
+) {
+    if u == 0xffffu16 || v == 0xffffu16 || u == v { return }
+    aaic_add_strong_dir(mut s_deg, mut s_adj, u, v)
+    aaic_add_strong_dir(mut s_deg, mut s_adj, v, u)
+}
+
+@overflow(wrap)
+priv fn aaic_register_als(
+    t: Tables,
+    s: SolverState,
+    cand_node: [u16; 1024],
+    mut n_lo: [u64; 1024],
+    mut n_hi: [u64; 1024],
+    mut p_lo: [u64; 1024],
+    mut p_hi: [u64; 1024],
+    mut n_dig: [u8; 1024],
+    mut n_cell: [u8; 1024],
+    n_single: u64,
+    mut n_nodes: u64,
+    mut s_deg: [u8; 1024],
+    mut s_adj: [[u16; 16]; 1024],
+    acells: [u8; 4],
+    sz: u64,
+    umask: u16,
+) {
+    let als_nodes = [0xffffu16; 4]
+    let acnt: u64 = 0u64
+    let dm = umask
+    while dm != 0u16 {
+        let d = dm.trailing_zeros().to_u64()
+        let dbit = 1u16 << d.to_u16()
+        dm = dm & (dm - 1u16)
+
+        let dlo: u64 = 0u64
+        let dhi: u64 = 0u64
+        for p in 0u64..sz {
+            let cell = acells[p & 3u64].to_u64() & 127u64
+            if (s.cands[cell] & dbit) != 0u16 {
+                if cell < 64u64 {
+                    dlo = dlo | (1u64 << cell)
+                } else {
+                    dhi = dhi | (1u64 << (cell - 64u64))
+                }
+            }
+        }
+        let nd = aaic_get_or_add_node(
+            t,
+            cand_node,
+            mut n_lo,
+            mut n_hi,
+            mut p_lo,
+            mut p_hi,
+            mut n_dig,
+            mut n_cell,
+            n_single,
+            mut n_nodes,
+            dlo,
+            dhi,
+            d,
+        )
+        als_nodes[acnt & 3u64] = nd
+        acnt = acnt + 1u64
+    }
+
+    for a in 0u64..acnt {
+        let na = als_nodes[a & 3u64]
+        if na == 0xffffu16 { continue }
+        for b in (a + 1u64)..acnt {
+            let nb = als_nodes[b & 3u64]
+            if nb != 0xffffu16 && na != nb {
+                aaic_add_strong(mut s_deg, mut s_adj, na, nb)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn aaic_try_deduct(
+    t: Tables,
+    mut s: SolverState,
+    n_lo: [u64; 1024],
+    n_hi: [u64; 1024],
+    p_lo: [u64; 1024],
+    p_hi: [u64; 1024],
+    n_dig: [u8; 1024],
+    n_cell: [u8; 1024],
+    u: u64,
+    v: u64,
+) -> bool {
+    let um = u & 1023u64
+    let vm = v & 1023u64
+    let du = n_dig[um].to_u64()
+    let dv = n_dig[vm].to_u64()
+    let cu = n_cell[um].to_u64()
+    let cv = n_cell[vm].to_u64()
+
+    if du == dv {
+        let chg = false
+        if u == v && cu < 81u64 {
+            let keep = 1u16 << du.to_u16()
+            if elim_mask(t, mut s, cu, (~keep) & 0x1ffu16) {
+                chg = true
+            }
+        }
+        let elo = p_lo[um] & p_lo[vm] & (~(n_lo[um] | n_lo[vm]))
+        let ehi = p_hi[um] & p_hi[vm] & (~(n_hi[um] | n_hi[vm]))
+        if (elo | ehi) != 0u64 {
+            if elim_digit_in_bits(t, mut s, elo, ehi, du) {
+                chg = true
+            }
+        }
+        return chg
+    }
+
+    if cu < 81u64 && cv < 81u64 {
+        if cu == cv {
+            let keep = (1u16 << du.to_u16()) | (1u16 << dv.to_u16())
+            return elim_mask(t, mut s, cu, (~keep) & 0x1ffu16)
+        }
+        if cells_see(t, cu, cv) {
+            let chg = false
+            if elim_digit(t, mut s, cu, dv) { chg = true }
+            if elim_digit(t, mut s, cv, du) { chg = true }
+            return chg
+        }
+        return false
+    }
+
+    if cu < 81u64 && cv == 255u64 {
+        if aaic_bit_in(cu, p_lo[vm], p_hi[vm]) {
+            return elim_digit(t, mut s, cu, dv)
+        }
+        return false
+    }
+
+    if cv < 81u64 && cu == 255u64 {
+        if aaic_bit_in(cv, p_lo[um], p_hi[um]) {
+            return elim_digit(t, mut s, cv, du)
+        }
+        return false
+    }
+
+    false
+}
+
+@overflow(wrap)
+fn step_aic_als(t: Tables, mut s: SolverState) -> bool {
+    let n_lo = [0u64; 1024]
+    let n_hi = [0u64; 1024]
+    let p_lo = [0u64; 1024]
+    let p_hi = [0u64; 1024]
+    let n_dig = [0u8; 1024]
+    let n_cell = [255u8; 1024]
+    let cand_node = [0xffffu16; 1024]
+    let n_nodes: u64 = 0u64
+
+    for c in 0u64..81u64 {
+        let cm = c & 127u64
+        let m = s.cands[cm]
+        while m != 0u16 {
+            let d = m.trailing_zeros().to_u64()
+            m = m & (m - 1u16)
+            if n_nodes < 1024u64 {
+                let idx = n_nodes & 1023u64
+                n_lo[idx] = if c < 64u64 { 1u64 << c } else { 0u64 }
+                n_hi[idx] = if c >= 64u64 { 1u64 << (c - 64u64) } else { 0u64 }
+                p_lo[idx] = t.peer_lo[cm]
+                p_hi[idx] = t.peer_hi[cm]
+                n_dig[idx] = d.to_u8()
+                n_cell[idx] = c.to_u8()
+                cand_node[(c * 9u64 + d) & 1023u64] = n_nodes.to_u16()
+                n_nodes = n_nodes + 1u64
+            }
+        }
+    }
+    if n_nodes == 0u64 { return false }
+    let n_single = n_nodes
+
+    let s_deg = [0u8; 1024]
+    let s_adj = [[0u16; 16]; 1024]
+
+    for c in 0u64..81u64 {
+        let m = s.cands[c & 127u64]
+        if m.popcount() == 2u16 {
+            let d0 = m.trailing_zeros().to_u64()
+            let d1 = (m & (m - 1u16)).trailing_zeros().to_u64()
+            let n0 = cand_node[(c * 9u64 + d0) & 1023u64]
+            let n1 = cand_node[(c * 9u64 + d1) & 1023u64]
+            aaic_add_strong(mut s_deg, mut s_adj, n0, n1)
+        }
+    }
+
+    for u in 0u64..27u64 {
+        let um = u & 31u64
+        let base = u * 9u64
+        for d in 0u64..9u64 {
+            let pm = s.unit_dig[(base + d) & 255u64]
+            if pm.popcount() == 2u16 {
+                let p1 = pm.trailing_zeros().to_u64()
+                let p2 = (pm & (pm - 1u16)).trailing_zeros().to_u64()
+                if p1 < 9u64 && p2 < 9u64 {
+                    let c1 = t.units[um][p1].to_u64()
+                    let c2 = t.units[um][p2].to_u64()
+                    let n1 = cand_node[(c1 * 9u64 + d) & 1023u64]
+                    let n2 = cand_node[(c2 * 9u64 + d) & 1023u64]
+                    aaic_add_strong(mut s_deg, mut s_adj, n1, n2)
+                }
+            }
+        }
+    }
+
+    let unit_cells = [[0u8; 16]; 32]
+    let unit_masks = [[0u16; 16]; 32]
+    let unit_len = [0u8; 32]
+    let n_als: u64 = 0u64
+
+    for u in 0u64..27u64 {
+        let um = u & 31u64
+        let n: u64 = 0u64
+        for k in 0u64..9u64 {
+            let c = t.units[um][k].to_u64() & 127u64
+            let m = s.cands[c]
+            let pc = m.popcount()
+            if pc >= 2u16 && pc <= 4u16 {
+                let nm = n & 15u64
+                unit_cells[um][nm] = c.to_u8()
+                unit_masks[um][nm] = m
+                n = n + 1u64
+            }
+        }
+        unit_len[um] = n.to_u8()
+        if n < 2u64 { continue }
+
+        for i in 0u64..(n - 1u64) {
+            let im = i & 15u64
+            let c0 = unit_cells[um][im].to_u64() & 127u64
+            let m0 = unit_masks[um][im]
+            for j in (i + 1u64)..n {
+                let jm = j & 15u64
+                let c1 = unit_cells[um][jm].to_u64() & 127u64
+                let u01 = m0 | unit_masks[um][jm]
+                if u01.popcount() == 3u16 {
+                    if u >= 18u64 && (t.cell_row[c0] == t.cell_row[c1] || t.cell_col[c0] == t.cell_col[c1]) {
+                        continue
+                    }
+                    let acells = [c0.to_u8(), c1.to_u8(), 0u8, 0u8]
+                    aaic_register_als(
+                        t,
+                        s,
+                        cand_node,
+                        mut n_lo,
+                        mut n_hi,
+                        mut p_lo,
+                        mut p_hi,
+                        mut n_dig,
+                        mut n_cell,
+                        n_single,
+                        mut n_nodes,
+                        mut s_deg,
+                        mut s_adj,
+                        acells,
+                        2u64,
+                        u01,
+                    )
+                    n_als = n_als + 1u64
+                }
+            }
+        }
+    }
+
+    for u in 0u64..27u64 {
+        let um = u & 31u64
+        let n = unit_len[um].to_u64()
+        if n < 3u64 { continue }
+        for i in 0u64..(n - 2u64) {
+            let im = i & 15u64
+            let c0 = unit_cells[um][im].to_u64() & 127u64
+            let m0 = unit_masks[um][im]
+            for j in (i + 1u64)..(n - 1u64) {
+                let jm = j & 15u64
+                let c1 = unit_cells[um][jm].to_u64() & 127u64
+                let u01 = m0 | unit_masks[um][jm]
+                if u01.popcount() > 4u16 { continue }
+                for k in (j + 1u64)..n {
+                    let km = k & 15u64
+                    let c2 = unit_cells[um][km].to_u64() & 127u64
+                    let u012 = u01 | unit_masks[um][km]
+                    if u012.popcount() == 4u16 {
+                        if u >= 18u64 {
+                            let same_r = t.cell_row[c0] == t.cell_row[c1] && t.cell_row[c1] == t.cell_row[c2]
+                            let same_c = t.cell_col[c0] == t.cell_col[c1] && t.cell_col[c1] == t.cell_col[c2]
+                            if same_r || same_c { continue }
+                        }
+                        let acells = [c0.to_u8(), c1.to_u8(), c2.to_u8(), 0u8]
+                        aaic_register_als(
+                            t,
+                            s,
+                            cand_node,
+                            mut n_lo,
+                            mut n_hi,
+                            mut p_lo,
+                            mut p_hi,
+                            mut n_dig,
+                            mut n_cell,
+                            n_single,
+                            mut n_nodes,
+                            mut s_deg,
+                            mut s_adj,
+                            acells,
+                            3u64,
+                            u012,
+                        )
+                        n_als = n_als + 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if n_als == 0u64 { return false }
+
+    // Filter digit buckets to ONLY strong-linked nodes (s_deg > 0) and precompute CSR weak edges
+    let dig_cnt = [0u16; 16]
+    for i in 0u64..n_nodes {
+        let im = i & 1023u64
+        if s_deg[im] == 0u8 { continue }
+        let d = n_dig[im].to_u64() & 15u64
+        dig_cnt[d] = dig_cnt[d] + 1u16
+    }
+    let dig_off = [0u16; 16]
+    let dig_cur = [0u16; 16]
+    let dig_end = [0u16; 16]
+    let running: u16 = 0u16
+    for d in 0u64..9u64 {
+        dig_off[d] = running
+        dig_cur[d] = running
+        running = running + dig_cnt[d]
+        dig_end[d] = running
+    }
+    let dig_list = [0u16; 1024]
+    for i in 0u64..n_nodes {
+        let im = i & 1023u64
+        if s_deg[im] == 0u8 { continue }
+        let d = n_dig[im].to_u64() & 15u64
+        let pos = dig_cur[d].to_u64() & 1023u64
+        dig_list[pos] = i.to_u16()
+        dig_cur[d] = dig_cur[d] + 1u16
+    }
+
+    let w_off = [0u32; 1024]
+    let w_end = [0u32; 1024]
+    let w_adj = Vec.with_capacity<u16>(8192u64)
+    for u in 0u64..n_nodes {
+        let um = u & 1023u64
+        if s_deg[um] == 0u8 { continue }
+        w_off[um] = w_adj.len().to_u32()
+        let du = n_dig[um].to_u64() & 15u64
+        let cu = n_cell[um].to_u64()
+        if cu < 81u64 {
+            let other = s.cands[cu & 127u64] & (~(1u16 << du.to_u16()))
+            while other != 0u16 {
+                let d2 = other.trailing_zeros().to_u64()
+                other = other & (other - 1u16)
+                let nb = cand_node[(cu * 9u64 + d2) & 1023u64].to_u64()
+                if nb < n_nodes && s_deg[nb & 1023u64] != 0u8 {
+                    w_adj.push(nb.to_u16())
+                }
+            }
+        }
+        let dstart = dig_off[du].to_u64()
+        let dend = dig_end[du].to_u64()
+        let ulo = n_lo[um]
+        let uhi = n_hi[um]
+        let plo = p_lo[um]
+        let phi = p_hi[um]
+        for idx in dstart..dend {
+            let v = dig_list[idx & 1023u64].to_u64() & 1023u64
+            if v == um { continue }
+            if ((ulo & n_lo[v]) | (uhi & n_hi[v])) != 0u64 { continue }
+            if ((n_lo[v] & (~plo)) | (n_hi[v] & (~phi))) == 0u64 {
+                w_adj.push(v.to_u16())
+            }
+        }
+        w_end[um] = w_adj.len().to_u32()
+    }
+
+    let vis_stamp = [0u16; 2048]
+    let queue = [0u16; 2048]
+    let stamp: u16 = 0u16
+
+    for u in 0u64..n_nodes {
+        let um = u & 1023u64
+        if s_deg[um] == 0u8 { continue }
+        stamp = stamp + 1u16
+
+        let qh: u64 = 0u64
+        let qt: u64 = 1u64
+        let start_st = (u << 1u64) & 2047u64
+        vis_stamp[start_st] = stamp
+        queue[0u64] = start_st.to_u16()
+
+        while qh < qt {
+            let cur = queue[qh & 2047u64].to_u64()
+            qh = qh + 1u64
+            let cur_node = (cur >> 1u64) & 1023u64
+            let truth = cur & 1u64
+
+            if truth == 0u64 {
+                let deg = s_deg[cur_node].to_u64()
+                for k in 0u64..deg {
+                    let nb = s_adj[cur_node][k & 15u64].to_u64() & 1023u64
+                    let nst = ((nb << 1u64) | 1u64) & 2047u64
+                    if vis_stamp[nst] != stamp {
+                        vis_stamp[nst] = stamp
+                        queue[qt & 2047u64] = nst.to_u16()
+                        qt = qt + 1u64
+                    }
+                }
+            } else {
+                let wlen = w_adj.len()
+                let ws = w_off[cur_node].to_u64()
+                let we0 = w_end[cur_node].to_u64()
+                let we = if we0 <= wlen { we0 } else { wlen }
+                for wi in ws..we {
+                    let v = w_adj[wi].to_u64() & 1023u64
+                    let nst = (v << 1u64) & 2047u64
+                    if vis_stamp[nst] != stamp {
+                        vis_stamp[nst] = stamp
+                        queue[qt & 2047u64] = nst.to_u16()
+                        qt = qt + 1u64
+                    }
+                }
+            }
+        }
+
+        let changed = false
+        for qi in 1u64..qt {
+            let st = queue[qi & 2047u64].to_u64()
+            if (st & 1u64) == 0u64 { continue }
+            let v = (st >> 1u64) & 1023u64
+            if aaic_try_deduct(t, mut s, n_lo, n_hi, p_lo, p_hi, n_dig, n_cell, um, v) {
+                changed = true
+            }
+        }
+        if changed { return true }
+    }
+
+    false
+}
+
+// ==================== Strategy 32: AIC with URs ====================
+
+@overflow(wrap)
+@inline
+priv fn uraic_add_dir_link(
+    mut ur_deg: [u8; 1024],
+    mut ur_adj: [[u16; 8]; 1024],
+    u: u64,
+    v: u64
+) {
+    let ui = u & 1023u64
+    let deg = ur_deg[ui].to_u64()
+    let vt = v.to_u16()
+    for i in 0u64..deg {
+        if ur_adj[ui][i & 7u64] == vt { return }
+    }
+    if deg < 8u64 {
+        ur_adj[ui][deg & 7u64] = vt
+        ur_deg[ui] = (deg + 1u64).to_u8()
+    }
+}
+
+@inline
+priv fn uraic_add_link(
+    mut ur_deg: [u8; 1024],
+    mut ur_adj: [[u16; 8]; 1024],
+    u: u64,
+    v: u64
+) {
+    uraic_add_dir_link(mut ur_deg, mut ur_adj, u, v)
+    uraic_add_dir_link(mut ur_deg, mut ur_adj, v, u)
+}
+
+@overflow(wrap)
+@inline
+priv fn uraic_add_biloc(
+    mut biloc_deg: [u8; 1024],
+    mut biloc_adj: [[u8; 4]; 1024],
+    node: u64,
+    peer_c: u64
+) {
+    let ni = node & 1023u64
+    let deg = biloc_deg[ni].to_u64()
+    let pc = peer_c.to_u8()
+    for i in 0u64..deg {
+        if biloc_adj[ni][i & 3u64] == pc { return }
+    }
+    if deg < 4u64 {
+        biloc_adj[ni][deg & 3u64] = pc
+        biloc_deg[ni] = (deg + 1u64).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn uraic_check_rect(
+    t: Tables,
+    mut s: SolverState,
+    c0: u64,
+    c1: u64,
+    c2: u64,
+    c3: u64,
+    mut ur_deg: [u8; 1024],
+    mut ur_adj: [[u16; 8]; 1024],
+    mut has_ur_link: bool
+) -> bool {
+    let m0 = s.cands[c0 & 127u64]
+    let m1 = s.cands[c1 & 127u64]
+    let m2 = s.cands[c2 & 127u64]
+    let m3 = s.cands[c3 & 127u64]
+    let comm = m0 & m1 & m2 & m3
+    if comm.popcount() < 2u16 { return false }
+
+    let corners = [c0, c1, c2, c3]
+    let mx = comm
+    while mx != 0u16 {
+        let x = mx.trailing_zeros().to_u64()
+        mx = mx & (mx - 1u16)
+        let my = mx
+        while my != 0u16 {
+            let y = my.trailing_zeros().to_u64()
+            my = my & (my - 1u16)
+            let pmask = (1u16 << x.to_u16()) | (1u16 << y.to_u16())
+            let not_p = ~pmask
+            let extras = [m0 & not_p, m1 & not_p, m2 & not_p, m3 & not_p]
+            let g_cnt = extras[0u64].popcount()
+                      + extras[1u64].popcount()
+                      + extras[2u64].popcount()
+                      + extras[3u64].popcount()
+
+            if g_cnt == 1u16 {
+                for k in 0u64..4u64 {
+                    let ek = extras[k & 3u64]
+                    if ek != 0u16 {
+                        let gd = ek.trailing_zeros().to_u64()
+                        let gc = corners[k & 3u64]
+                        if elim_mask(t, mut s, gc, (~(1u16 << gd.to_u16())) & 0x1ffu16) {
+                            return true
+                        }
+                    }
+                }
+            } else if g_cnt == 2u16 {
+                let ga_c: u64 = 0u64
+                let ga_d: u64 = 0u64
+                let gb_c: u64 = 0u64
+                let gb_d: u64 = 0u64
+                let g_idx: u64 = 0u64
+                for k in 0u64..4u64 {
+                    let ek = extras[k & 3u64]
+                    while ek != 0u16 {
+                        let gd = ek.trailing_zeros().to_u64()
+                        ek = ek & (ek - 1u16)
+                        if g_idx == 0u64 {
+                            ga_c = corners[k & 3u64]
+                            ga_d = gd
+                        } else {
+                            gb_c = corners[k & 3u64]
+                            gb_d = gd
+                        }
+                        g_idx = g_idx + 1u64
+                    }
+                }
+                if ga_c == gb_c {
+                    if elim_mask(t, mut s, ga_c, pmask) {
+                        return true
+                    }
+                } else {
+                    uraic_add_link(mut ur_deg, mut ur_adj, ga_c * 9u64 + ga_d, gb_c * 9u64 + gb_d)
+                    has_ur_link = true
+                }
+            }
+
+            let floor_cnt: u64 = 0u64
+            let roof_a: u64 = 0u64
+            let roof_b: u64 = 0u64
+            let roof_cnt: u64 = 0u64
+            for k in 0u64..4u64 {
+                if extras[k & 3u64] == 0u16 {
+                    floor_cnt = floor_cnt + 1u64
+                } else {
+                    if roof_cnt == 0u64 {
+                        roof_a = corners[k & 3u64]
+                    } else {
+                        roof_b = corners[k & 3u64]
+                    }
+                    roof_cnt = roof_cnt + 1u64
+                }
+            }
+            if floor_cnt == 2u64 && roof_cnt == 2u64 {
+                let shared_u = (t.cell_unit_bits[roof_a & 127u64] & t.cell_unit_bits[roof_b & 127u64]).to_u64()
+                while shared_u != 0u64 {
+                    let u = shared_u.trailing_zeros()
+                    shared_u = shared_u & (shared_u - 1u64)
+                    if s.unit_dig[(u * 9u64 + x) & 255u64].popcount() == 2u16 {
+                        let ea = elim_digit(t, mut s, roof_a, y)
+                        let eb = elim_digit(t, mut s, roof_b, y)
+                        if ea || eb { return true }
+                    }
+                    if s.unit_dig[(u * 9u64 + y) & 255u64].popcount() == 2u16 {
+                        let ea = elim_digit(t, mut s, roof_a, x)
+                        let eb = elim_digit(t, mut s, roof_b, x)
+                        if ea || eb { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+@inline
+priv fn uraic_visit_true(
+    t: Tables,
+    mut s: SolverState,
+    c1: u64,
+    d1: u64,
+    c2: u64,
+    d2: u64,
+    stamp: u16,
+    mut vis_stamp: [u16; 2048],
+    mut queue: [u16; 2048],
+    mut qt: u64
+) -> bool {
+    let n2 = (c2 * 9u64 + d2) & 1023u64
+    let ns = ((n2 << 1u64) | 1u64) & 2047u64
+    if vis_stamp[ns] == stamp { return false }
+    vis_stamp[ns] = stamp
+    queue[qt & 2047u64] = ns.to_u16()
+    qt = qt + 1u64
+
+    if c2 == c1 && d2 == d1 {
+        let keep = 1u16 << d1.to_u16()
+        if elim_mask(t, mut s, c1, (~keep) & 0x1ffu16) { return true }
+        if elim_digit_in_bits(t, mut s, t.peer_lo[c1 & 127u64], t.peer_hi[c1 & 127u64], d1) { return true }
+    } else if c2 == c1 && d2 != d1 {
+        let keep = (1u16 << d1.to_u16()) | (1u16 << d2.to_u16())
+        if elim_mask(t, mut s, c1, (~keep) & 0x1ffu16) { return true }
+    } else if c2 != c1 && d2 == d1 {
+        let plo = t.peer_lo[c1 & 127u64] & t.peer_lo[c2 & 127u64]
+        let phi = t.peer_hi[c1 & 127u64] & t.peer_hi[c2 & 127u64]
+        if elim_digit_in_bits(t, mut s, plo, phi, d1) { return true }
+    } else if c2 != c1 && d2 != d1 && cells_see(t, c1, c2) {
+        let e1 = elim_digit(t, mut s, c1, d2)
+        let e2 = elim_digit(t, mut s, c2, d1)
+        if e1 || e2 { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn uraic_run_bfs(
+    t: Tables,
+    mut s: SolverState,
+    ur_deg: [u8; 1024],
+    ur_adj: [[u16; 8]; 1024]
+) -> bool {
+    let dig_lo = [0u64; 16]
+    let dig_hi = [0u64; 16]
+    for c in 0u64..81u64 {
+        let m = s.cands[c & 127u64]
+        while m != 0u16 {
+            let d = m.trailing_zeros().to_u64() & 15u64
+            m = m & (m - 1u16)
+            if c < 64u64 {
+                dig_lo[d] = dig_lo[d] | (1u64 << c)
+            } else {
+                dig_hi[d] = dig_hi[d] | (1u64 << (c - 64u64))
+            }
+        }
+    }
+
+    let biloc_deg = [0u8; 1024]
+    let biloc_adj = [[0u8; 4]; 1024]
+    for u in 0u64..27u64 {
+        let um = u & 31u64
+        for d in 0u64..9u64 {
+            let pm = s.unit_dig[(u * 9u64 + d) & 255u64]
+            if pm.popcount() == 2u16 {
+                let p1 = pm.trailing_zeros().to_u64()
+                let p2 = (pm & (pm - 1u16)).trailing_zeros().to_u64()
+                if p1 < 9u64 && p2 < 9u64 {
+                    let c1 = t.units[um][p1].to_u64()
+                    let c2 = t.units[um][p2].to_u64()
+                    uraic_add_biloc(mut biloc_deg, mut biloc_adj, c1 * 9u64 + d, c2)
+                    uraic_add_biloc(mut biloc_deg, mut biloc_adj, c2 * 9u64 + d, c1)
+                }
+            }
+        }
+    }
+
+    let vis_stamp = [0u16; 2048]
+    let queue = [0u16; 2048]
+    let stamp: u16 = 0u16
+
+    for c1 in 0u64..81u64 {
+        let m1 = s.cands[c1 & 127u64]
+        if m1 == 0u16 { continue }
+        let is_bival1 = m1.popcount() == 2u16
+        let md1 = m1
+        while md1 != 0u16 {
+            let d1 = md1.trailing_zeros().to_u64()
+            md1 = md1 & (md1 - 1u16)
+            let n1 = (c1 * 9u64 + d1) & 1023u64
+            if !is_bival1 && biloc_deg[n1] == 0u8 && ur_deg[n1] == 0u8 {
+                continue
+            }
+
+            stamp = stamp + 1u16
+            let start_st = (n1 << 1u64) & 2047u64
+            vis_stamp[start_st] = stamp
+            queue[0u64] = start_st.to_u16()
+            let qh: u64 = 0u64
+            let qt: u64 = 1u64
+
+            while qh < qt {
+                let cur_st = queue[qh & 2047u64].to_u64()
+                qh = qh + 1u64
+                let cur_node = (cur_st >> 1u64) & 1023u64
+                let truth = cur_st & 1u64
+                let cc = cur_node / 9u64
+                let cd = cur_node % 9u64
+
+                if truth == 0u64 {
+                    let cm = s.cands[cc & 127u64]
+                    if cm.popcount() == 2u16 {
+                        let d2 = (cm & (~(1u16 << cd.to_u16()))).trailing_zeros().to_u64()
+                        if uraic_visit_true(t, mut s, c1, d1, cc, d2, stamp, mut vis_stamp, mut queue, mut qt) {
+                            return true
+                        }
+                    }
+                    let bdeg = biloc_deg[cur_node].to_u64()
+                    for i in 0u64..bdeg {
+                        let c2 = biloc_adj[cur_node][i & 3u64].to_u64()
+                        if uraic_visit_true(t, mut s, c1, d1, c2, cd, stamp, mut vis_stamp, mut queue, mut qt) {
+                            return true
+                        }
+                    }
+                    let udeg = ur_deg[cur_node].to_u64()
+                    for i in 0u64..udeg {
+                        let n2 = ur_adj[cur_node][i & 7u64].to_u64()
+                        let c2 = n2 / 9u64
+                        let d2 = n2 % 9u64
+                        if uraic_visit_true(t, mut s, c1, d1, c2, d2, stamp, mut vis_stamp, mut queue, mut qt) {
+                            return true
+                        }
+                    }
+                } else {
+                    let cm = s.cands[cc & 127u64] & (~(1u16 << cd.to_u16()))
+                    while cm != 0u16 {
+                        let d2 = cm.trailing_zeros().to_u64()
+                        cm = cm & (cm - 1u16)
+                        let ns = ((cc * 9u64 + d2) << 1u64) & 2047u64
+                        if vis_stamp[ns] != stamp {
+                            vis_stamp[ns] = stamp
+                            queue[qt & 2047u64] = ns.to_u16()
+                            qt = qt + 1u64
+                        }
+                    }
+                    let cd_m = cd & 15u64
+                    let plo = t.peer_lo[cc & 127u64] & dig_lo[cd_m]
+                    while plo != 0u64 {
+                        let c2 = plo.trailing_zeros()
+                        plo = plo & (plo - 1u64)
+                        let ns = ((c2 * 9u64 + cd) << 1u64) & 2047u64
+                        if vis_stamp[ns] != stamp {
+                            vis_stamp[ns] = stamp
+                            queue[qt & 2047u64] = ns.to_u16()
+                            qt = qt + 1u64
+                        }
+                    }
+                    let phi = t.peer_hi[cc & 127u64] & dig_hi[cd_m]
+                    while phi != 0u64 {
+                        let c2 = 64u64 + phi.trailing_zeros()
+                        phi = phi & (phi - 1u64)
+                        let ns = ((c2 * 9u64 + cd) << 1u64) & 2047u64
+                        if vis_stamp[ns] != stamp {
+                            vis_stamp[ns] = stamp
+                            queue[qt & 2047u64] = ns.to_u16()
+                            qt = qt + 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+fn step_aic_ur(t: Tables, mut s: SolverState) -> bool {
+    let ur_deg = [0u8; 1024]
+    let ur_adj = [[0u16; 8]; 1024]
+    let has_ur_link = false
+
+    for b in 0u64..3u64 {
+        let rb = b * 3u64
+        for dr1 in 0u64..2u64 {
+            let r1 = rb + dr1
+            for dr2 in (dr1 + 1u64)..3u64 {
+                let r2 = rb + dr2
+                for s1 in 0u64..2u64 {
+                    let cb1 = s1 * 3u64
+                    for s2 in (s1 + 1u64)..3u64 {
+                        let cb2 = s2 * 3u64
+                        for dc1 in 0u64..3u64 {
+                            let c1 = cb1 + dc1
+                            for dc2 in 0u64..3u64 {
+                                let c2 = cb2 + dc2
+                                let k0 = r1 * 9u64 + c1
+                                let k1 = r1 * 9u64 + c2
+                                let k2 = r2 * 9u64 + c1
+                                let k3 = r2 * 9u64 + c2
+                                if uraic_check_rect(t, mut s, k0, k1, k2, k3, mut ur_deg, mut ur_adj, mut has_ur_link) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for st in 0u64..3u64 {
+        let cb = st * 3u64
+        for dc1 in 0u64..2u64 {
+            let c1 = cb + dc1
+            for dc2 in (dc1 + 1u64)..3u64 {
+                let c2 = cb + dc2
+                for b1 in 0u64..2u64 {
+                    let rb1 = b1 * 3u64
+                    for b2 in (b1 + 1u64)..3u64 {
+                        let rb2 = b2 * 3u64
+                        for dr1 in 0u64..3u64 {
+                            let r1 = rb1 + dr1
+                            for dr2 in 0u64..3u64 {
+                                let r2 = rb2 + dr2
+                                let k0 = r1 * 9u64 + c1
+                                let k1 = r1 * 9u64 + c2
+                                let k2 = r2 * 9u64 + c1
+                                let k3 = r2 * 9u64 + c2
+                                if uraic_check_rect(t, mut s, k0, k1, k2, k3, mut ur_deg, mut ur_adj, mut has_ur_link) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_ur_link { return false }
+    uraic_run_bfs(t, mut s, ur_deg, ur_adj)
+}
+
+// ==================== Strategy 33: AIC with Exotic Links ====================
+
+@overflow(wrap)
+@inline
+priv fn eaic_add_edge(
+    mut ex_deg: [u8; 2048],
+    mut ex_adj: [[u16; 8]; 2048],
+    from_st: u64,
+    to_st: u64
+) -> bool {
+    let fm = from_st & 2047u64
+    let deg = ex_deg[fm].to_u64()
+    let dst = to_st.to_u16()
+    for k in 0u64..deg {
+        if ex_adj[fm][k & 7u64] == dst { return false }
+    }
+    if deg < 8u64 {
+        ex_adj[fm][deg & 7u64] = dst
+        ex_deg[fm] = (deg + 1u64).to_u8()
+        return true
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn eaic_collect_er(
+    t: Tables,
+    s: SolverState,
+    mut ex_deg: [u8; 2048],
+    mut ex_adj: [[u16; 8]; 2048]
+) -> bool {
+    let added = false
+    for d in 0u64..9u64 {
+        for bx in 0u64..9u64 {
+            let bm = s.unit_dig[((18u64 + bx) * 9u64 + d) & 255u64]
+            if bm == 0u16 { continue }
+            let bmi = bm.to_u64() & 511u64
+            if t.box_row_seg[bmi] != 3u8 || t.box_col_seg[bmi] != 3u8 { continue }
+
+            let br = bx / 3u64
+            let bc = bx % 3u64
+            let box_row_mask = ~(0x7u16 << (bc * 3u64).to_u16())
+            let box_col_mask = ~(0x7u16 << (br * 3u64).to_u16())
+
+            for er in 0u64..3u64 {
+                let rem_c = bm & (~(0x7u16 << (er * 3u64).to_u16()))
+                let ec = t.box_col_seg[rem_c.to_u64() & 511u64].to_u64()
+                if ec < 3u64 {
+                    let r_board = br * 3u64 + er
+                    let c_board = bc * 3u64 + ec
+                    let row_out = s.unit_dig[(r_board * 9u64 + d) & 255u64] & box_row_mask
+                    let col_out = s.unit_dig[((9u64 + c_board) * 9u64 + d) & 255u64] & box_col_mask
+                    if row_out == 0u16 || col_out == 0u16 { continue }
+
+                    let rm = row_out
+                    while rm != 0u16 {
+                        let c_out = rm.trailing_zeros().to_u64()
+                        rm = rm & (rm - 1u16)
+                        let rc = r_board * 9u64 + c_out
+                        let rc_0 = (rc * 9u64 + d) << 1u64
+                        let rc_1 = rc_0 | 1u64
+
+                        let cm = col_out
+                        while cm != 0u16 {
+                            let r_out = cm.trailing_zeros().to_u64()
+                            cm = cm & (cm - 1u16)
+                            let cc = r_out * 9u64 + c_board
+                            let cc_0 = (cc * 9u64 + d) << 1u64
+                            let cc_1 = cc_0 | 1u64
+                            if eaic_add_edge(mut ex_deg, mut ex_adj, rc_1, cc_0) { added = true }
+                            if eaic_add_edge(mut ex_deg, mut ex_adj, cc_1, rc_0) { added = true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    added
+}
+
+@overflow(wrap)
+priv fn eaic_collect_almost_xwing(
+    s: SolverState,
+    mut ex_deg: [u8; 2048],
+    mut ex_adj: [[u16; 8]; 2048]
+) -> bool {
+    let added = false
+    for d in 0u64..9u64 {
+        for axis in 0u64..2u64 {
+            let by_rows = axis == 0u64
+            let unit_base = if by_rows { 0u64 } else { 9u64 }
+            let cover_base = if by_rows { 9u64 } else { 0u64 }
+
+            for u1 in 0u64..9u64 {
+                let m1 = s.unit_dig[((unit_base + u1) * 9u64 + d) & 255u64]
+                if m1.popcount() != 2u16 { continue }
+                let p1 = m1.trailing_zeros().to_u64()
+                let p2 = (m1 & (m1 - 1u16)).trailing_zeros().to_u64()
+
+                for u2 in 0u64..9u64 {
+                    if u2 == u1 { continue }
+                    let m2 = s.unit_dig[((unit_base + u2) * 9u64 + d) & 255u64]
+                    if (m2 & m1) == 0u16 { continue }
+                    let fins = m2 & (~m1)
+                    if fins.popcount() != 1u16 { continue }
+
+                    let f_pos = fins.trailing_zeros().to_u64()
+                    let f_cell = if by_rows { u2 * 9u64 + f_pos } else { f_pos * 9u64 + u2 }
+                    let f_0 = (f_cell * 9u64 + d) << 1u64
+                    let f_1 = f_0 | 1u64
+
+                    let u_excl = ~((1u16 << u1.to_u16()) | (1u16 << u2.to_u16()))
+                    for ci in 0u64..2u64 {
+                        let cp = if ci == 0u64 { p1 } else { p2 }
+                        let cmask = s.unit_dig[((cover_base + cp) * 9u64 + d) & 255u64] & u_excl
+                        while cmask != 0u16 {
+                            let pos = cmask.trailing_zeros().to_u64()
+                            cmask = cmask & (cmask - 1u16)
+                            let e_cell = if by_rows { pos * 9u64 + cp } else { cp * 9u64 + pos }
+                            let e_0 = (e_cell * 9u64 + d) << 1u64
+                            let e_1 = e_0 | 1u64
+                            if eaic_add_edge(mut ex_deg, mut ex_adj, f_0, e_0) { added = true }
+                            if eaic_add_edge(mut ex_deg, mut ex_adj, e_1, f_1) { added = true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    added
+}
+
+@overflow(wrap)
+priv fn eaic_collect_almost_ywing(
+    t: Tables,
+    s: SolverState,
+    dig_lo: [u64; 16],
+    dig_hi: [u64; 16],
+    mut ex_deg: [u8; 2048],
+    mut ex_adj: [[u16; 8]; 2048]
+) -> bool {
+    let added = false
+    for p in 0u64..81u64 {
+        let mp = s.cands[p]
+        if mp.popcount() != 3u16 { continue }
+
+        let pincers = [0u8; 32]
+        let n_pin: u64 = 0u64
+        for k in 0u64..20u64 {
+            let peer = t.peers[p][k].to_u64() & 127u64
+            if s.cands[peer].popcount() == 2u16 {
+                pincers[n_pin & 31u64] = peer.to_u8()
+                n_pin = n_pin + 1u64
+            }
+        }
+        if n_pin < 2u64 { continue }
+
+        for i in 0u64..(n_pin - 1u64) {
+            let p1 = pincers[i & 31u64].to_u64() & 127u64
+            let m1 = s.cands[p1]
+            for j in (i + 1u64)..n_pin {
+                let p2 = pincers[j & 31u64].to_u64() & 127u64
+                let m2 = s.cands[p2]
+                if m1 == m2 { continue }
+
+                let c_bit = m1 & m2
+                if c_bit.popcount() != 1u16 { continue }
+                if (c_bit & mp) != 0u16 { continue }
+                let ab = m1 ^ m2
+                if (ab & mp) != ab { continue }
+                if (m1 & mp).popcount() != 1u16 || (m2 & mp).popcount() != 1u16 { continue }
+
+                let k_bit = mp ^ ab
+                let k_dig = k_bit.trailing_zeros().to_u64()
+                let c_dig = c_bit.trailing_zeros().to_u64() & 15u64
+
+                let pk_0 = (p * 9u64 + k_dig) << 1u64
+                let pk_1 = pk_0 | 1u64
+
+                let elo = t.peer_lo[p1] & t.peer_lo[p2] & dig_lo[c_dig]
+                let ehi = t.peer_hi[p1] & t.peer_hi[p2] & dig_hi[c_dig]
+                for half in 0u64..2u64 {
+                    let bits = if half == 0u64 { elo } else { ehi }
+                    let base = if half == 0u64 { 0u64 } else { 64u64 }
+                    while bits != 0u64 {
+                        let e_cell = base + bits.trailing_zeros()
+                        bits = bits & (bits - 1u64)
+                        let ec_0 = (e_cell * 9u64 + c_dig) << 1u64
+                        let ec_1 = ec_0 | 1u64
+                        if eaic_add_edge(mut ex_deg, mut ex_adj, pk_0, ec_0) { added = true }
+                        if eaic_add_edge(mut ex_deg, mut ex_adj, ec_1, pk_1) { added = true }
+                    }
+                }
+            }
+        }
+    }
+    added
+}
+
+@overflow(wrap)
+@inline
+priv fn eaic_has_strong(t: Tables, s: SolverState, c: u64, d: u64) -> bool {
+    let cm = c & 127u64
+    if s.cands[cm].popcount() == 2u16 { return true }
+    let r = t.cell_row[cm].to_u64()
+    if s.unit_dig[(r * 9u64 + d) & 255u64].popcount() == 2u16 { return true }
+    let col = t.cell_col[cm].to_u64()
+    if s.unit_dig[((9u64 + col) * 9u64 + d) & 255u64].popcount() == 2u16 { return true }
+    let bx = t.cell_box[cm].to_u64()
+    s.unit_dig[((18u64 + bx) * 9u64 + d) & 255u64].popcount() == 2u16
+}
+
+@overflow(wrap)
+@inline
+priv fn eaic_try_deduce(
+    t: Tables,
+    mut s: SolverState,
+    c1: u64,
+    d1: u64,
+    c2: u64,
+    d2: u64
+) -> bool {
+    let m1 = c1 & 127u64
+    let m2 = c2 & 127u64
+    if m2 == m1 {
+        if d2 == d1 {
+            let changed = false
+            if elim_mask(t, mut s, m1, (~(1u16 << d1.to_u16())) & 0x1ffu16) {
+                changed = true
+            }
+            if elim_digit_in_bits(t, mut s, t.peer_lo[m1], t.peer_hi[m1], d1) {
+                changed = true
+            }
+            return changed
+        } else {
+            let keep = (1u16 << d1.to_u16()) | (1u16 << d2.to_u16())
+            return elim_mask(t, mut s, m1, (~keep) & 0x1ffu16)
+        }
+    } else if d2 == d1 {
+        return elim_digit_in_bits(
+            t,
+            mut s,
+            t.peer_lo[m1] & t.peer_lo[m2],
+            t.peer_hi[m1] & t.peer_hi[m2],
+            d1
+        )
+    } else if cells_see(t, m1, m2) {
+        let changed = false
+        if elim_digit(t, mut s, m1, d2) { changed = true }
+        if elim_digit(t, mut s, m2, d1) { changed = true }
+        return changed
+    }
+    false
+}
+
+@overflow(wrap)
+fn step_aic_exotic(t: Tables, mut s: SolverState) -> bool {
+    let dig_lo = [0u64; 16]
+    let dig_hi = [0u64; 16]
+    for c in 0u64..81u64 {
+        let mm = s.cands[c]
+        while mm != 0u16 {
+            let d = mm.trailing_zeros().to_u64() & 15u64
+            mm = mm & (mm - 1u16)
+            if c < 64u64 {
+                dig_lo[d] = dig_lo[d] | (1u64 << c)
+            } else {
+                dig_hi[d] = dig_hi[d] | (1u64 << (c - 64u64))
+            }
+        }
+    }
+
+    let ex_deg = [0u8; 2048]
+    let ex_adj = [[0u16; 8]; 2048]
+    let has_exotic = false
+    if eaic_collect_er(t, s, mut ex_deg, mut ex_adj) { has_exotic = true }
+    if eaic_collect_almost_xwing(s, mut ex_deg, mut ex_adj) { has_exotic = true }
+    if eaic_collect_almost_ywing(t, s, dig_lo, dig_hi, mut ex_deg, mut ex_adj) { has_exotic = true }
+    if !has_exotic { return false }
+
+    let vis_stamp = [0u16; 2048]
+    let queue = [0u16; 2048]
+    let stamp: u16 = 0u16
+
+    for c1 in 0u64..81u64 {
+        let m1 = s.cands[c1]
+        if m1 == 0u16 { continue }
+        let mm = m1
+        while mm != 0u16 {
+            let d1 = mm.trailing_zeros().to_u64()
+            mm = mm & (mm - 1u16)
+            let start_st = ((c1 * 9u64 + d1) << 1u64) & 2047u64
+            if ex_deg[start_st] == 0u8 && !eaic_has_strong(t, s, c1, d1) { continue }
+
+            stamp = stamp + 1u16
+            vis_stamp[start_st] = stamp
+            queue[0u64] = start_st.to_u16()
+            let qh: u64 = 0u64
+            let qt: u64 = 1u64
+
+            while qh < qt {
+                let st = queue[qh & 2047u64].to_u64() & 2047u64
+                qh = qh + 1u64
+                let node = (st >> 1u64) & 1023u64
+                let truth = st & 1u64
+                let c = (node / 9u64) & 127u64
+                let d = node % 9u64
+
+                let edeg = ex_deg[st].to_u64()
+                for k in 0u64..edeg {
+                    let nxt = ex_adj[st][k & 7u64].to_u64() & 2047u64
+                    if vis_stamp[nxt] != stamp {
+                        vis_stamp[nxt] = stamp
+                        queue[qt & 2047u64] = nxt.to_u16()
+                        qt = qt + 1u64
+                        if (nxt & 1u64) == 1u64 {
+                            let n2 = (nxt >> 1u64) & 1023u64
+                            let c2 = (n2 / 9u64) & 127u64
+                            let d2 = n2 % 9u64
+                            if eaic_try_deduce(t, mut s, c1, d1, c2, d2) {
+                                return true
+                            }
+                        }
+                    }
+                }
+
+                if truth == 0u64 {
+                    let cmask = s.cands[c]
+                    if cmask.popcount() == 2u16 {
+                        let d2 = (cmask ^ (1u16 << d.to_u16())).trailing_zeros().to_u64()
+                        let nxt = (((c * 9u64 + d2) << 1u64) | 1u64) & 2047u64
+                        if vis_stamp[nxt] != stamp {
+                            vis_stamp[nxt] = stamp
+                            queue[qt & 2047u64] = nxt.to_u16()
+                            qt = qt + 1u64
+                            if eaic_try_deduce(t, mut s, c1, d1, c, d2) {
+                                return true
+                            }
+                        }
+                    }
+
+                    for uk in 0u64..3u64 {
+                        let uid = if uk == 0u64 {
+                            t.cell_row[c].to_u64()
+                        } else if uk == 1u64 {
+                            9u64 + t.cell_col[c].to_u64()
+                        } else {
+                            18u64 + t.cell_box[c].to_u64()
+                        }
+                        let um = s.unit_dig[(uid * 9u64 + d) & 255u64]
+                        if um.popcount() == 2u16 {
+                            let my_pos = if uk == 0u64 {
+                                t.cell_col[c].to_u64()
+                            } else if uk == 1u64 {
+                                t.cell_row[c].to_u64()
+                            } else {
+                                t.cell_boxpos[c].to_u64()
+                            }
+                            let o_pos = (um ^ (1u16 << my_pos.to_u16())).trailing_zeros().to_u64()
+                            if o_pos < 9u64 {
+                                let c2 = t.units[uid & 31u64][o_pos].to_u64() & 127u64
+                                let nxt = (((c2 * 9u64 + d) << 1u64) | 1u64) & 2047u64
+                                if vis_stamp[nxt] != stamp {
+                                    vis_stamp[nxt] = stamp
+                                    queue[qt & 2047u64] = nxt.to_u16()
+                                    qt = qt + 1u64
+                                    if eaic_try_deduce(t, mut s, c1, d1, c2, d) {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let other_d = s.cands[c] & (~(1u16 << d.to_u16()))
+                    while other_d != 0u16 {
+                        let d2 = other_d.trailing_zeros().to_u64()
+                        other_d = other_d & (other_d - 1u16)
+                        let nxt = ((c * 9u64 + d2) << 1u64) & 2047u64
+                        if vis_stamp[nxt] != stamp {
+                            vis_stamp[nxt] = stamp
+                            queue[qt & 2047u64] = nxt.to_u16()
+                            qt = qt + 1u64
+                        }
+                    }
+
+                    let dm = d & 15u64
+                    let plo = t.peer_lo[c] & dig_lo[dm]
+                    let phi = t.peer_hi[c] & dig_hi[dm]
+                    for half in 0u64..2u64 {
+                        let bits = if half == 0u64 { plo } else { phi }
+                        let base = if half == 0u64 { 0u64 } else { 64u64 }
+                        while bits != 0u64 {
+                            let c2 = base + bits.trailing_zeros()
+                            bits = bits & (bits - 1u64)
+                            let nxt = ((c2 * 9u64 + d) << 1u64) & 2047u64
+                            if vis_stamp[nxt] != stamp {
+                                vis_stamp[nxt] = stamp
+                                queue[qt & 2047u64] = nxt.to_u16()
+                                qt = qt + 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
