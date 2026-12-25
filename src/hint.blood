@@ -1,0 +1,25 @@
+namespace sudoku
+
+// The solver as a small WebAssembly module, for hints in the browser.
+// blood build sudoku --release --emit cdylib --target wasm32-unknown-unknown -o solver.wasm
+
+// `grid` is 81 numbers (0 = empty) and `cands` the small numbers still possible, bit 0 = the 1.
+// Takes one step, leaves the small numbers after it in `cands`, and returns the technique's id or -1.
+@export("next_hint")
+pub fn next_hint(grid: [u8], mut cands: [u16]) -> i32 {
+    if grid.len() != 81u64 || cands.len() != 81u64 { return -1i32 }
+    let g = [0u8; 81]
+    let c = [0u16; 81]
+    for i in 0u64..81u64 {
+        g[i] = grid[i]
+        c[i] = cands[i]
+    }
+    let t = Tables.build()
+    let s = SolverState.from_cands(t, g, c)
+    let id = next_step(t, mut s)
+    for i in 0u64..81u64 {
+        cands[i] = s.cands_at(i)
+    }
+    if id == 255u8 { return -1i32 }
+    id.to_i32()
+}

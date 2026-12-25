@@ -475,6 +475,60 @@ pub fn solve_human(t: Tables, puzzle: [u8; 81], capture_tech: u8) -> SolveReport
     }
 }
 
+// Rebuilds a state from a board and the small numbers still possible in its empty cells.
+@overflow(wrap)
+pub fn SolverState.from_cands(t: Tables, grid: [u8; 81], cands: [u16; 81]) -> SolverState {
+    let s = SolverState {
+        grid: grid
+        cands: [0u16; 128]
+        unit_dig: [0u16; 256]
+        singles_lo: 0u64
+        singles_hi: 0u64
+        unsolved: 0u8
+        contradiction: false
+    }
+    for i in 0u64..81u64 {
+        if grid[i] != 0u8 { continue }
+        let m = cands[i] & 0x1ffu16
+        s.unsolved = s.unsolved + 1u8
+        if m == 0u16 { s.contradiction = true }
+        s.cands[i] = m
+        if m != 0u16 && (m & (m - 1u16)) == 0u16 { set_single_bit(mut s, i) }
+        let r = t.cell_row[i].to_u64()
+        let c = t.cell_col[i].to_u64()
+        let bx = t.cell_box[i].to_u64()
+        let bp = t.cell_boxpos[i].to_u64()
+        let mm = m
+        while mm != 0u16 {
+            let d = mm.trailing_zeros().to_u64()
+            mm = mm & (mm - 1u16)
+            let ri = (r * 9u64 + d) & 255u64
+            let ci = ((9u64 + c) * 9u64 + d) & 255u64
+            let bi = ((18u64 + bx) * 9u64 + d) & 255u64
+            s.unit_dig[ri] = s.unit_dig[ri] | (1u16 << c.to_u16())
+            s.unit_dig[ci] = s.unit_dig[ci] | (1u16 << r.to_u16())
+            s.unit_dig[bi] = s.unit_dig[bi] | (1u16 << bp.to_u16())
+        }
+    }
+    s
+}
+
+// One step from here with the easiest technique that works. Returns its id, or 255 if none does.
+@overflow(wrap)
+pub fn next_step(t: Tables, mut s: SolverState) -> u8 {
+    if s.unsolved == 0u8 || s.contradiction { return 255u8 }
+    let ord = solve_order_table()
+    for oi in 0u64..num_techniques() {
+        let id = ord[oi & 63u64]
+        if run_technique(t, mut s, id) { return id }
+    }
+    255u8
+}
+
+pub fn SolverState.cands_at(s: SolverState, i: u64) -> u16 {
+    s.cands[i & 127u64]
+}
+
 // State just before and after the first time a technique was used in a solve.
 pub struct Snapshot {
     id: u8

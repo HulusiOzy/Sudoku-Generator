@@ -2,4 +2,5 @@ Package {
     name: "sudoku"
     version: "0.1.0"
     entry: "sudoku.main"
+    ffi: Ffi { symbols: ["next_hint"] }
 }
