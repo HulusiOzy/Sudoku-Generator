@@ -23,3 +23,35 @@ pub fn next_hint(grid: [u8], mut cands: [u16]) -> i32 {
     if id == 255u8 { return -1i32 }
     id.to_i32()
 }
+
+// Solves `puzzle` (81 bytes, 0 = empty) up through `target` technique and writes:
+//   out_pos (81B), out_sol (81B), out_before (81x u16), out_after (81x u16).
+// Returns 1 if solved and `target` was captured, 0 otherwise.
+@export("snapshot_for")
+pub fn snapshot_for(
+    puzzle: [u8],
+    target: i32,
+    mut out_pos: [u8],
+    mut out_sol: [u8],
+    mut out_before: [u16],
+    mut out_after: [u16],
+) -> i32 {
+    if puzzle.len() != 81u64 || out_pos.len() != 81u64 || out_sol.len() != 81u64 || out_before.len() != 81u64 || out_after.len() != 81u64 {
+        return 0i32
+    }
+    if target < 0i32 || target >= 49i32 { return 0i32 }
+    let g = [0u8; 81]
+    for i in 0u64..81u64 {
+        g[i] = puzzle[i]
+    }
+    let t = Tables.build()
+    let rep = solve_human(t, g, target.to_u8())
+    if !rep.solved || !rep.captured { return 0i32 }
+    for i in 0u64..81u64 {
+        out_pos[i] = rep.snapshot_grid[i]
+        out_sol[i] = rep.final_grid[i]
+        out_before[i] = rep.snapshot_cands[i]
+        out_after[i] = rep.snapshot_after_cands[i]
+    }
+    1i32
+}
