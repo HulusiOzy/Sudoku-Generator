@@ -39,7 +39,7 @@ pub fn snapshot_for(
     if puzzle.len() != 81u64 || out_pos.len() != 81u64 || out_sol.len() != 81u64 || out_before.len() != 81u64 || out_after.len() != 81u64 {
         return 0i32
     }
-    if target < 0i32 || target >= 49i32 { return 0i32 }
+    if target < 0i32 || target >= num_techniques().to_i32() { return 0i32 }
     let g = [0u8; 81]
     for i in 0u64..81u64 {
         g[i] = puzzle[i]

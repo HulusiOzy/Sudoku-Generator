@@ -1,0 +1,901 @@
+namespace sudoku
+
+// Uniqueness, Remote Pairs, and ALS-XY-Wing Strategies (IDs 52..60):
+//   52: Remote Pairs
+//   53: Unique Rectangle (Types 1..4)
+//   54: BUG+1
+//   55: Hidden Rectangle
+//   56: Avoidable Rectangle (Types 1..2)
+//   57: Extended Rectangle (Types 1..2)
+//   58: Tridagon (12-cell 3-digit deadly pattern across 4 boxes)
+//   59: Gurth's Theorem (180-degree rotational clue symmetry)
+//   60: ALS-XY-Wing (3 linked Almost Locked Sets)
+
+@overflow(wrap)
+@inline
+priv fn is_given_cell(s: SolverState, c: u64) -> bool {
+    if c < 64u64 {
+        (s.given_lo & (1u64 << c)) != 0u64
+    } else {
+        (s.given_hi & (1u64 << (c - 64u64))) != 0u64
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn ur_strong_in_unit(s: SolverState, unit: u64, d: u64, p1: u64, p2: u64) -> bool {
+    let m = s.unit_dig[(unit * 9u64 + d) & 255u64]
+    let want = (1u16 << p1.to_u16()) | (1u16 << p2.to_u16())
+    (m & (~want)) == 0u16 && (m & want) == want
+}
+
+@overflow(wrap)
+@inline
+priv fn ur_unit_pos(t: Tables, unit: u64, cell: u64) -> u64 {
+    let c = cell & 127u64
+    if unit < 9u64 {
+        t.cell_col[c].to_u64()
+    } else if unit < 18u64 {
+        t.cell_row[c].to_u64()
+    } else {
+        t.cell_boxpos[c].to_u64()
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn ur_strong_link(t: Tables, s: SolverState, a: u64, b: u64, d: u64) -> bool {
+    let ca = a & 127u64
+    let cb = b & 127u64
+    if t.cell_row[ca] == t.cell_row[cb] {
+        let u = t.cell_row[ca].to_u64()
+        if ur_strong_in_unit(s, u, d, ur_unit_pos(t, u, ca), ur_unit_pos(t, u, cb)) {
+            return true
+        }
+    }
+    if t.cell_col[ca] == t.cell_col[cb] {
+        let u = 9u64 + t.cell_col[ca].to_u64()
+        if ur_strong_in_unit(s, u, d, ur_unit_pos(t, u, ca), ur_unit_pos(t, u, cb)) {
+            return true
+        }
+    }
+    if t.cell_box[ca] == t.cell_box[cb] {
+        let u = 18u64 + t.cell_box[ca].to_u64()
+        if ur_strong_in_unit(s, u, d, ur_unit_pos(t, u, ca), ur_unit_pos(t, u, cb)) {
+            return true
+        }
+    }
+    false
+}
+
+// ==================== Strategy 52: Remote Pairs ====================
+
+@overflow(wrap)
+fn step_remote_pairs(t: Tables, mut s: SolverState) -> bool {
+    let seen_pair = [0u16; 64]
+    let n_seen: u64 = 0u64
+
+    for start in 0u64..81u64 {
+        let pair = s.cands[start]
+        if pair.popcount() != 2u16 { continue }
+
+        // Avoid re-running BFS for the same candidate pair mask
+        let dup = false
+        for k in 0u64..n_seen {
+            if seen_pair[k & 63u64] == pair {
+                dup = true
+                break
+            }
+        }
+        if dup { continue }
+        if n_seen < 64u64 {
+            seen_pair[n_seen & 63u64] = pair
+            n_seen = n_seen + 1u64
+        }
+
+        // Collect all cells with exact candidate mask `pair`
+        let cells = [0u8; 32]
+        let nc: u64 = 0u64
+        for i in 0u64..81u64 {
+            if s.cands[i] == pair && nc < 32u64 {
+                cells[nc & 31u64] = i.to_u8()
+                nc = nc + 1u64
+            }
+        }
+        if nc < 4u64 { continue }
+
+        // BFS 2-colouring over cells with `pair`; opposite-parity nodes at distance >= 3
+        // (i.e. chain length >= 4) eliminate both digits of `pair` from all common peers.
+        let color = [0u8; 32] // 0 = unvisited, 1 = color A, 2 = color B
+        let dist = [0u8; 32]
+        let queue = [0u8; 32]
+        for root in 0u64..nc {
+            if color[root & 31u64] != 0u8 { continue }
+            color[root & 31u64] = 1u8
+            dist[root & 31u64] = 0u8
+            queue[0u64] = root.to_u8()
+            let qh: u64 = 0u64
+            let qt: u64 = 1u64
+            let comp = [0u8; 32]
+            let ncomp: u64 = 0u64
+
+            while qh < qt {
+                let u = queue[qh & 31u64].to_u64()
+                qh = qh + 1u64
+                comp[ncomp & 31u64] = u.to_u8()
+                ncomp = ncomp + 1u64
+                let cu = cells[u & 31u64].to_u64()
+                let next_col: u8 = if color[u & 31u64] == 1u8 { 2u8 } else { 1u8 }
+                for v in 0u64..nc {
+                    if color[v & 31u64] != 0u8 { continue }
+                    let cv = cells[v & 31u64].to_u64()
+                    if cells_see(t, cu, cv) {
+                        color[v & 31u64] = next_col
+                        dist[v & 31u64] = dist[u & 31u64] + 1u8
+                        queue[qt & 31u64] = v.to_u8()
+                        qt = qt + 1u64
+                    }
+                }
+            }
+
+            if ncomp < 4u64 { continue }
+            let d1 = pair.trailing_zeros().to_u64()
+            let d2 = (pair & (pair - 1u16)).trailing_zeros().to_u64()
+
+            for a_idx in 0u64..ncomp {
+                let ua = comp[a_idx & 31u64].to_u64()
+                let ca = cells[ua & 31u64].to_u64() & 127u64
+                for b_idx in (a_idx + 1u64)..ncomp {
+                    let ub = comp[b_idx & 31u64].to_u64()
+                    if color[ua & 31u64] == color[ub & 31u64] { continue }
+                    let cb = cells[ub & 31u64].to_u64() & 127u64
+                    if cells_see(t, ca, cb) { continue } // distance 1 is just a naked pair
+                    let plo = t.peer_lo[ca] & t.peer_lo[cb]
+                    let phi = t.peer_hi[ca] & t.peer_hi[cb]
+                    let c1 = elim_digit_in_bits(t, mut s, plo, phi, d1)
+                    let c2 = elim_digit_in_bits(t, mut s, plo, phi, d2)
+                    if c1 || c2 { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 53: Unique Rectangle (Types 1..4) ====================
+
+@overflow(wrap)
+fn step_unique_rectangle(t: Tables, mut s: SolverState) -> bool {
+    for r1 in 0u64..8u64 {
+        for r2 in (r1 + 1u64)..9u64 {
+            for c1 in 0u64..8u64 {
+                for c2 in (c1 + 1u64)..9u64 {
+                    let cs = [
+                        (r1 * 9u64 + c1) & 127u64,
+                        (r1 * 9u64 + c2) & 127u64,
+                        (r2 * 9u64 + c1) & 127u64,
+                        (r2 * 9u64 + c2) & 127u64,
+                    ]
+                    // Must span exactly 2 boxes
+                    let b0 = t.cell_box[cs[0u64]]
+                    let b1 = t.cell_box[cs[1u64]]
+                    let b2 = t.cell_box[cs[2u64]]
+                    let b3 = t.cell_box[cs[3u64]]
+                    let bmask: u16 = (1u16 << b0.to_u16()) | (1u16 << b1.to_u16()) | (1u16 << b2.to_u16()) | (1u16 << b3.to_u16())
+                    if bmask.popcount() != 2u16 { continue }
+
+                    let common = s.cands[cs[0u64]] & s.cands[cs[1u64]] & s.cands[cs[2u64]] & s.cands[cs[3u64]]
+                    if common.popcount() < 2u16 { continue }
+
+                    // Iterate candidate pairs (d1, d2) inside `common`
+                    let m1 = common
+                    while m1 != 0u16 {
+                        let d1 = m1.trailing_zeros().to_u64()
+                        m1 = m1 & (m1 - 1u16)
+                        let m2 = m1
+                        while m2 != 0u16 {
+                            let d2 = m2.trailing_zeros().to_u64()
+                            m2 = m2 & (m2 - 1u16)
+                            let pair = (1u16 << d1.to_u16()) | (1u16 << d2.to_u16())
+
+                            let floors: u64 = 0u64
+                            let roofs = [0u64; 4]
+                            let n_roofs: u64 = 0u64
+                            for k in 0u64..4u64 {
+                                if s.cands[cs[k]] == pair {
+                                    floors = floors + 1u64
+                                } else {
+                                    roofs[n_roofs & 3u64] = cs[k]
+                                    n_roofs = n_roofs + 1u64
+                                }
+                            }
+
+                            // Type 1: 3 pure floors + 1 roof -> eliminate {d1, d2} from roof
+                            if floors == 3u64 && n_roofs == 1u64 {
+                                if elim_mask(t, mut s, roofs[0u64], pair) {
+                                    return true
+                                }
+                            }
+
+                            // Types 2, 3, 4: 2 pure floors + 2 roofs
+                            if floors == 2u64 && n_roofs == 2u64 {
+                                let rf0 = roofs[0u64] & 127u64
+                                let rf1 = roofs[1u64] & 127u64
+                                let ex0 = s.cands[rf0] & (~pair)
+                                let ex1 = s.cands[rf1] & (~pair)
+
+                                // Type 2: both roofs have the exact same single extra candidate X
+                                if ex0 == ex1 && ex0.popcount() == 1u16 {
+                                    let x = ex0.trailing_zeros().to_u64()
+                                    let plo = t.peer_lo[rf0] & t.peer_lo[rf1]
+                                    let phi = t.peer_hi[rf0] & t.peer_hi[rf1]
+                                    if elim_digit_in_bits(t, mut s, plo, phi, x) {
+                                        return true
+                                    }
+                                }
+
+                                // Type 4: roofs share a unit and one of {d1, d2} is strongly linked there
+                                if cells_see(t, rf0, rf1) {
+                                    if ur_strong_link(t, s, rf0, rf1, d1) {
+                                        let a = elim_digit(t, mut s, rf0, d2)
+                                        let b = elim_digit(t, mut s, rf1, d2)
+                                        if a || b { return true }
+                                    }
+                                    if ur_strong_link(t, s, rf0, rf1, d2) {
+                                        let a = elim_digit(t, mut s, rf0, d1)
+                                        let b = elim_digit(t, mut s, rf1, d1)
+                                        if a || b { return true }
+                                    }
+                                }
+
+                                // Type 3: roofs share a unit and their combined extras form a naked pair
+                                // with one other cell in that shared unit.
+                                let ex_union = ex0 | ex1
+                                if cells_see(t, rf0, rf1) && ex_union.popcount() == 2u16 {
+                                    for pass in 0u64..3u64 {
+                                        let shared_unit: u64 = 99u64
+                                        if pass == 0u64 && t.cell_row[rf0] == t.cell_row[rf1] {
+                                            shared_unit = t.cell_row[rf0].to_u64()
+                                        } else if pass == 1u64 && t.cell_col[rf0] == t.cell_col[rf1] {
+                                            shared_unit = 9u64 + t.cell_col[rf0].to_u64()
+                                        } else if pass == 2u64 && t.cell_box[rf0] == t.cell_box[rf1] {
+                                            shared_unit = 18u64 + t.cell_box[rf0].to_u64()
+                                        }
+                                        if shared_unit >= 27u64 { continue }
+
+                                        for p in 0u64..9u64 {
+                                            let partner = t.units[shared_unit & 31u64][p].to_u64() & 127u64
+                                            if partner == rf0 || partner == rf1 { continue }
+                                            let pm = s.cands[partner]
+                                            if pm != 0u16 && (pm & (~ex_union)) == 0u16 {
+                                                // Found a naked pair {ex_union} with `partner` + roofs
+                                                let changed = false
+                                                for q in 0u64..9u64 {
+                                                    let tc = t.units[shared_unit & 31u64][q].to_u64() & 127u64
+                                                    if tc == rf0 || tc == rf1 || tc == partner { continue }
+                                                    if elim_mask(t, mut s, tc, ex_union) {
+                                                        changed = true
+                                                    }
+                                                }
+                                                if changed { return true }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 54: BUG+1 ====================
+
+@overflow(wrap)
+fn step_bug_plus_1(t: Tables, mut s: SolverState) -> bool {
+    let bug_cell: u64 = 99u64
+    let n_unsolved: u64 = 0u64
+    for i in 0u64..81u64 {
+        let m = s.cands[i]
+        if m == 0u16 { continue }
+        n_unsolved = n_unsolved + 1u64
+        let pc = m.popcount()
+        if pc == 2u16 { continue }
+        if pc == 3u16 && bug_cell == 99u64 {
+            bug_cell = i
+        } else {
+            return false
+        }
+    }
+    if bug_cell >= 81u64 || n_unsolved < 4u64 { return false }
+
+    // In a valid BUG+1 state, every digit in every unit appears twice except
+    // the forced digit in `bug_cell`, which appears 3 times in its row, col, and box.
+    let r = t.cell_row[bug_cell].to_u64()
+    let c = t.cell_col[bug_cell].to_u64()
+    let bx = t.cell_box[bug_cell].to_u64()
+    let m = s.cands[bug_cell]
+    while m != 0u16 {
+        let d = m.trailing_zeros().to_u64()
+        m = m & (m - 1u16)
+        let rc = s.unit_dig[(r * 9u64 + d) & 255u64].popcount()
+        let cc = s.unit_dig[((9u64 + c) * 9u64 + d) & 255u64].popcount()
+        let bc = s.unit_dig[((18u64 + bx) * 9u64 + d) & 255u64].popcount()
+        if rc == 3u16 && cc == 3u16 && bc == 3u16 {
+            let other = s.cands[bug_cell] & (~(1u16 << d.to_u16()))
+            return elim_mask(t, mut s, bug_cell, other)
+        }
+    }
+    false
+}
+
+// ==================== Strategy 55: Hidden Rectangle ====================
+
+@overflow(wrap)
+fn step_hidden_rectangle(t: Tables, mut s: SolverState) -> bool {
+    for r1 in 0u64..8u64 {
+        for r2 in (r1 + 1u64)..9u64 {
+            for c1 in 0u64..8u64 {
+                for c2 in (c1 + 1u64)..9u64 {
+                    let cs = [
+                        (r1 * 9u64 + c1) & 127u64,
+                        (r1 * 9u64 + c2) & 127u64,
+                        (r2 * 9u64 + c1) & 127u64,
+                        (r2 * 9u64 + c2) & 127u64,
+                    ]
+                    let bmask: u16 = (1u16 << t.cell_box[cs[0u64]].to_u16())
+                        | (1u16 << t.cell_box[cs[1u64]].to_u16())
+                        | (1u16 << t.cell_box[cs[2u64]].to_u16())
+                        | (1u16 << t.cell_box[cs[3u64]].to_u16())
+                    if bmask.popcount() != 2u16 { continue }
+
+                    let common = s.cands[cs[0u64]] & s.cands[cs[1u64]] & s.cands[cs[2u64]] & s.cands[cs[3u64]]
+                    if common.popcount() < 2u16 { continue }
+
+                    let m1 = common
+                    while m1 != 0u16 {
+                        let d1 = m1.trailing_zeros().to_u64()
+                        m1 = m1 & (m1 - 1u16)
+                        let m2 = m1
+                        while m2 != 0u16 {
+                            let d2 = m2.trailing_zeros().to_u64()
+                            m2 = m2 & (m2 - 1u16)
+                            let pair = (1u16 << d1.to_u16()) | (1u16 << d2.to_u16())
+
+                            // Look for a pure floor corner `f` and its diagonal opposite `opp`
+                            for f in 0u64..4u64 {
+                                if s.cands[cs[f]] != pair { continue }
+                                let opp = 3u64 - f
+                                // Row-mate and col-mate of `opp` inside the rectangle
+                                let rm = opp ^ 1u64
+                                let cm = opp ^ 2u64
+                                let c_opp = cs[opp]
+                                let c_rm = cs[rm]
+                                let c_cm = cs[cm]
+                                // If d1 is strongly linked in opp's row AND opp's col (within the UR),
+                                // then setting opp = d2 forces the deadly pattern -> eliminate d2 from opp.
+                                if ur_strong_link(t, s, c_opp, c_rm, d1) && ur_strong_link(t, s, c_opp, c_cm, d1) {
+                                    if elim_digit(t, mut s, c_opp, d2) { return true }
+                                }
+                                if ur_strong_link(t, s, c_opp, c_rm, d2) && ur_strong_link(t, s, c_opp, c_cm, d2) {
+                                    if elim_digit(t, mut s, c_opp, d1) { return true }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 56: Avoidable Rectangle (Types 1..2) ====================
+
+@overflow(wrap)
+fn step_avoidable_rectangle(t: Tables, mut s: SolverState) -> bool {
+    for r1 in 0u64..8u64 {
+        for r2 in (r1 + 1u64)..9u64 {
+            for c1 in 0u64..8u64 {
+                for c2 in (c1 + 1u64)..9u64 {
+                    let cs = [
+                        (r1 * 9u64 + c1) & 127u64,
+                        (r1 * 9u64 + c2) & 127u64,
+                        (r2 * 9u64 + c1) & 127u64,
+                        (r2 * 9u64 + c2) & 127u64,
+                    ]
+                    // No original givens allowed in an Avoidable Rectangle
+                    if is_given_cell(s, cs[0u64]) || is_given_cell(s, cs[1u64])
+                        || is_given_cell(s, cs[2u64]) || is_given_cell(s, cs[3u64]) {
+                        continue
+                    }
+                    let bmask: u16 = (1u16 << t.cell_box[cs[0u64]].to_u16())
+                        | (1u16 << t.cell_box[cs[1u64]].to_u16())
+                        | (1u16 << t.cell_box[cs[2u64]].to_u16())
+                        | (1u16 << t.cell_box[cs[3u64]].to_u16())
+                    if bmask.popcount() != 2u16 { continue }
+
+                    let solved_cnt: u64 = 0u64
+                    for k in 0u64..4u64 {
+                        if s.grid[cs[k]] != 0u8 {
+                            solved_cnt = solved_cnt + 1u64
+                        }
+                    }
+
+                    // Type 1: 3 non-given solved cells + 1 unsolved cell
+                    if solved_cnt == 3u64 {
+                        for u in 0u64..4u64 {
+                            if s.grid[cs[u]] != 0u8 { continue }
+                            let opp = 3u64 - u
+                            let rm = u ^ 1u64
+                            let cm = u ^ 2u64
+                            let v_opp = s.grid[cs[opp]]
+                            let v_rm = s.grid[cs[rm]]
+                            let v_cm = s.grid[cs[cm]]
+                            if v_rm == v_cm && v_rm != 0u8 && v_opp != 0u8 && v_opp != v_rm {
+                                // Placing v_opp in cs[u] completes a swappable non-given rectangle
+                                if elim_digit(t, mut s, cs[u], (v_opp - 1u8).to_u64()) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+
+                    // Type 2: 2 adjacent non-given solved cells (A, B) + 2 unsolved cells each holding {expected, X}
+                    if solved_cnt == 2u64 {
+                        // Adjacent pairs: (0,1)/(2,3) or (0,2)/(1,3)
+                        for orient in 0u64..2u64 {
+                            let s0 = if orient == 0u64 { 0u64 } else { 0u64 }
+                            let s1 = if orient == 0u64 { 1u64 } else { 2u64 }
+                            let u0 = if orient == 0u64 { 2u64 } else { 1u64 }
+                            let u1 = 3u64
+                            for flip in 0u64..2u64 {
+                                let a0 = if flip == 0u64 { s0 } else { u0 }
+                                let a1 = if flip == 0u64 { s1 } else { u1 }
+                                let b0 = if flip == 0u64 { u0 } else { s0 }
+                                let b1 = if flip == 0u64 { u1 } else { s1 }
+                                let v0 = s.grid[cs[a0]]
+                                let v1 = s.grid[cs[a1]]
+                                if v0 == 0u8 || v1 == 0u8 || v0 == v1 { continue }
+                                if s.grid[cs[b0]] != 0u8 || s.grid[cs[b1]] != 0u8 { continue }
+                                // To form deadly rectangle: cs[b0] needs v1, cs[b1] needs v0
+                                let d_b0 = 1u16 << (v1 - 1u8).to_u16()
+                                let d_b1 = 1u16 << (v0 - 1u8).to_u16()
+                                let cb0 = s.cands[cs[b0]]
+                                let cb1 = s.cands[cs[b1]]
+                                if (cb0 & d_b0) == 0u16 || (cb1 & d_b1) == 0u16 { continue }
+                                let ex0 = cb0 & (~d_b0)
+                                let ex1 = cb1 & (~d_b1)
+                                if ex0 == ex1 && ex0.popcount() == 1u16 {
+                                    let x = ex0.trailing_zeros().to_u64()
+                                    let plo = t.peer_lo[cs[b0]] & t.peer_lo[cs[b1]]
+                                    let phi = t.peer_hi[cs[b0]] & t.peer_hi[cs[b1]]
+                                    if elim_digit_in_bits(t, mut s, plo, phi, x) {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 57: Extended Rectangle ====================
+
+@overflow(wrap)
+priv fn ext_rect_axis(t: Tables, mut s: SolverState, by_rows: bool) -> bool {
+    // 2 lines (l1, l2) x 3 cross-lines (x1, x2, x3) spanning exactly 3 boxes (each cross-line pair in 1 box)
+    for l1 in 0u64..8u64 {
+        for l2 in (l1 + 1u64)..9u64 {
+            if l1 / 3u64 != l2 / 3u64 { continue } // both lines in same band/stack -> 3 boxes total
+            for x1 in 0u64..7u64 {
+                for x2 in (x1 + 1u64)..8u64 {
+                    if x1 / 3u64 == x2 / 3u64 { continue }
+                    for x3 in (x2 + 1u64)..9u64 {
+                        if x3 / 3u64 == x1 / 3u64 || x3 / 3u64 == x2 / 3u64 { continue }
+                        let cs = [
+                            (if by_rows { l1 * 9u64 + x1 } else { x1 * 9u64 + l1 }) & 127u64,
+                            (if by_rows { l1 * 9u64 + x2 } else { x2 * 9u64 + l1 }) & 127u64,
+                            (if by_rows { l1 * 9u64 + x3 } else { x3 * 9u64 + l1 }) & 127u64,
+                            (if by_rows { l2 * 9u64 + x1 } else { x1 * 9u64 + l2 }) & 127u64,
+                            (if by_rows { l2 * 9u64 + x2 } else { x2 * 9u64 + l2 }) & 127u64,
+                            (if by_rows { l2 * 9u64 + x3 } else { x3 * 9u64 + l2 }) & 127u64,
+                        ]
+                        // All 6 cells must be unsolved
+                        if s.cands[cs[0u64]] == 0u16 || s.cands[cs[1u64]] == 0u16 || s.cands[cs[2u64]] == 0u16
+                            || s.cands[cs[3u64]] == 0u16 || s.cands[cs[4u64]] == 0u16 || s.cands[cs[5u64]] == 0u16 {
+                            continue
+                        }
+
+                        // Type 1: 5 cells have union of exactly 3 digits `tri`, 6th cell (roof) has extras.
+                        // Soundness: every non-roof box-pair must share the same 2+ candidates from `tri`,
+                        // and `roof` can only eliminate `s.cands[mate] & tri` (digits that can swap with its box-mate).
+                        for roof in 0u64..6u64 {
+                            let mate = if roof < 3u64 { roof + 3u64 } else { roof - 3u64 }
+                            let tri: u16 = 0u16
+                            for k in 0u64..6u64 {
+                                if k != roof {
+                                    tri = tri | s.cands[cs[k]]
+                                }
+                            }
+                            if tri.popcount() != 3u16 { continue }
+                            if (s.cands[cs[roof]] & (~tri)) == 0u16 { continue }
+                            let roof_in_tri = s.cands[cs[roof]] & tri
+                            if roof_in_tri == 0u16 { continue }
+                            // Require each of the 3 box-pairs to have >= 2 common digits in `tri`
+                            // and all 3 digits of `tri` to appear in both lines.
+                            let l1_u = (s.cands[cs[0u64]] | s.cands[cs[1u64]] | s.cands[cs[2u64]]) & tri
+                            let l2_u = (s.cands[cs[3u64]] | s.cands[cs[4u64]] | s.cands[cs[5u64]]) & tri
+                            if l1_u != tri || l2_u != tri { continue }
+                            let ok = true
+                            for col_k in 0u64..3u64 {
+                                let p_a = s.cands[cs[col_k]] & tri
+                                let p_b = s.cands[cs[col_k + 3u64]] & tri
+                                if (p_a & p_b).popcount() < 2u16 || p_a != p_b {
+                                    ok = false
+                                    break
+                                }
+                            }
+                            if ok && elim_mask(t, mut s, cs[roof], roof_in_tri) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+fn step_extended_rectangle(t: Tables, mut s: SolverState) -> bool {
+    if ext_rect_axis(t, mut s, true) { return true }
+    ext_rect_axis(t, mut s, false)
+}
+
+// ==================== Strategy 58: Tridagon ====================
+
+@overflow(wrap)
+fn step_tridagon(t: Tables, mut s: SolverState) -> bool {
+    // 4 boxes at intersections of 2 bands (band1, band2) and 2 stacks (stack1, stack2).
+    // Each box uses either its main diagonal (k -> k) or anti-diagonal (k -> 2-k).
+    // The 12-cell 3-digit pattern is a true deadly pattern ONLY when an odd number of
+    // the 4 boxes (1 or 3) slope the opposite way (mask popcount == 1 or 3).
+    for band1 in 0u64..2u64 {
+        for band2 in (band1 + 1u64)..3u64 {
+            for stack1 in 0u64..2u64 {
+                for stack2 in (stack1 + 1u64)..3u64 {
+                    for mask in 0u64..16u64 {
+                        let pc = mask.popcount()
+                        if pc != 1u64 && pc != 3u64 { continue }
+                        let cs = [0u64; 12]
+                        let idx: u64 = 0u64
+                        let box_i: u64 = 0u64
+                        for bi in 0u64..2u64 {
+                            let band = if bi == 0u64 { band1 } else { band2 }
+                            for si in 0u64..2u64 {
+                                let stack = if si == 0u64 { stack1 } else { stack2 }
+                                let anti = ((mask >> box_i) & 1u64) != 0u64
+                                box_i = box_i + 1u64
+                                for k in 0u64..3u64 {
+                                    let r = band * 3u64 + k
+                                    let c = stack * 3u64 + (if anti { 2u64 - k } else { k })
+                                    cs[idx & 15u64] = (r * 9u64 + c) & 127u64
+                                    idx = idx + 1u64
+                                }
+                            }
+                        }
+
+                        let all_unsolved = true
+                        for k in 0u64..12u64 {
+                            if s.cands[cs[k]] == 0u16 {
+                                all_unsolved = false
+                                break
+                            }
+                        }
+                        if !all_unsolved { continue }
+
+                        for guard in 0u64..12u64 {
+                            let tri: u16 = 0u16
+                            for k in 0u64..12u64 {
+                                if k != guard {
+                                    tri = tri | s.cands[cs[k]]
+                                }
+                            }
+                            if tri.popcount() != 3u16 { continue }
+                            if (s.cands[cs[guard]] & (~tri)) == 0u16 { continue }
+                            let ok = true
+                            for k in 0u64..12u64 {
+                                if (s.cands[cs[k]] & tri).popcount() < 2u16 {
+                                    ok = false
+                                    break
+                                }
+                            }
+                            if ok && elim_mask(t, mut s, cs[guard], tri) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 59: Gurth's Theorem ====================
+
+@overflow(wrap)
+fn step_gurths_theorem(t: Tables, mut s: SolverState) -> bool {
+    // 1. Verify 180-degree rotational symmetry of the initial given positions
+    for i in 0u64..40u64 {
+        if is_given_cell(s, i) != is_given_cell(s, 80u64 - i) {
+            return false
+        }
+    }
+
+    // 2. Build involutive digit bijection map[1..9] from symmetric given pairs
+    let dmap = [0u8; 16] // dmap[d] = paired digit (1..9), 0 = unknown
+    for i in 0u64..40u64 {
+        if !is_given_cell(s, i) { continue }
+        let a = s.grid[i]
+        let b = s.grid[80u64 - i]
+        if a == 0u8 || b == 0u8 { return false }
+        let au = a.to_u64() & 15u64
+        let bu = b.to_u64() & 15u64
+        if dmap[au] != 0u8 && dmap[au] != b { return false }
+        if dmap[bu] != 0u8 && dmap[bu] != a { return false }
+        dmap[au] = b
+        dmap[bu] = a
+    }
+
+    // Check if the center cell (40) is given -> fixed point dmap[v] = v
+    if is_given_cell(s, 40u64) {
+        let v = s.grid[40u64]
+        let vu = v.to_u64() & 15u64
+        if dmap[vu] != 0u8 && dmap[vu] != v { return false }
+        dmap[vu] = v
+    }
+
+    // Deduce the unique fixed point if 8 digits are already paired
+    let unmapped: u64 = 0u64
+    let last_unmapped: u8 = 0u8
+    for d in 1u64..10u64 {
+        if dmap[d] == 0u8 {
+            unmapped = unmapped + 1u64
+            last_unmapped = d.to_u8()
+        }
+    }
+    if unmapped == 1u64 {
+        dmap[last_unmapped.to_u64() & 15u64] = last_unmapped
+    }
+
+    // Eliminate non-fixed-point digits from center cell 40 (if unsolved)
+    if s.cands[40u64] != 0u16 {
+        let bad: u16 = 0u16
+        for d in 1u64..10u64 {
+            if dmap[d] != 0u8 && dmap[d] != d.to_u8() {
+                bad = bad | (1u16 << (d - 1u64).to_u16())
+            }
+        }
+        if bad != 0u16 && elim_mask(t, mut s, 40u64, bad) {
+            return true
+        }
+    }
+
+    // Propagate symmetric placements for any solved cell whose twin is unsolved
+    for i in 0u64..81u64 {
+        let v = s.grid[i]
+        if v == 0u8 { continue }
+        let twin = 80u64 - i
+        if s.cands[twin] == 0u16 { continue }
+        let mapped = dmap[v.to_u64() & 15u64]
+        if mapped != 0u8 {
+            let keep = 1u16 << (mapped - 1u8).to_u16()
+            let drop = s.cands[twin] & (~keep)
+            if drop != 0u16 && elim_mask(t, mut s, twin, drop) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ==================== Strategy 60: ALS-XY-Wing ====================
+
+@overflow(wrap)
+priv fn als_xy_restricted(
+    t: Tables,
+    cells_a: [u8; 4],
+    na: u64,
+    cells_b: [u8; 4],
+    nb: u64,
+    s: SolverState,
+    d: u64
+) -> bool {
+    let dbit = 1u16 << d.to_u16()
+    let has_a = false
+    let has_b = false
+    for ia in 0u64..na {
+        let ca = cells_a[ia & 3u64].to_u64()
+        if (s.cands[ca] & dbit) == 0u16 { continue }
+        has_a = true
+        for ib in 0u64..nb {
+            let cb = cells_b[ib & 3u64].to_u64()
+            if (s.cands[cb] & dbit) == 0u16 { continue }
+            has_b = true
+            if ca == cb || !cells_see(t, ca, cb) {
+                return false
+            }
+        }
+    }
+    has_a && has_b
+}
+
+@overflow(wrap)
+fn step_als_xy_wing(t: Tables, mut s: SolverState) -> bool {
+    // Collect small ALSs (size 1..3 cells within a single unit, N cells with N+1 candidates)
+    let als_lo = [0u64; 128]
+    let als_hi = [0u64; 128]
+    let als_mask = [0u16; 128]
+    let als_cells = [[0u8; 4]; 128]
+    let als_n = [0u8; 128]
+    let count: u64 = 0u64
+
+    for u in 0u64..27u64 {
+        let uc = [0u8; 9]
+        let nu: u64 = 0u64
+        for p in 0u64..9u64 {
+            let c = t.units[u & 31u64][p].to_u64() & 127u64
+            let pc = s.cands[c].popcount()
+            if pc >= 2u16 && pc <= 4u16 {
+                uc[nu & 7u64] = c.to_u8()
+                if nu < 9u64 { uc[nu] = c.to_u8() }
+                nu = nu + 1u64
+            }
+        }
+        // Size-1 ALSs (bivalue cells)
+        for i in 0u64..nu {
+            if count >= 128u64 { break }
+            let c0 = uc[i].to_u64() & 127u64
+            if s.cands[c0].popcount() != 2u16 { continue }
+            let lo = if c0 < 64u64 { 1u64 << c0 } else { 0u64 }
+            let hi = if c0 >= 64u64 { 1u64 << (c0 - 64u64) } else { 0u64 }
+            // Dedup
+            let dup = false
+            for k in 0u64..count {
+                if als_lo[k] == lo && als_hi[k] == hi { dup = true; break }
+            }
+            if dup { continue }
+            als_lo[count] = lo
+            als_hi[count] = hi
+            als_mask[count] = s.cands[c0]
+            als_cells[count][0u64] = c0.to_u8()
+            als_n[count] = 1u8
+            count = count + 1u64
+        }
+        // Size-2 ALSs (2 cells, 3 candidates)
+        for i in 0u64..nu {
+            for j in (i + 1u64)..nu {
+                if count >= 128u64 { break }
+                let c0 = uc[i].to_u64() & 127u64
+                let c1 = uc[j].to_u64() & 127u64
+                let m = s.cands[c0] | s.cands[c1]
+                if m.popcount() != 3u16 { continue }
+                let lo = (if c0 < 64u64 { 1u64 << c0 } else { 0u64 }) | (if c1 < 64u64 { 1u64 << c1 } else { 0u64 })
+                let hi = (if c0 >= 64u64 { 1u64 << (c0 - 64u64) } else { 0u64 }) | (if c1 >= 64u64 { 1u64 << (c1 - 64u64) } else { 0u64 })
+                let dup = false
+                for k in 0u64..count {
+                    if als_lo[k] == lo && als_hi[k] == hi { dup = true; break }
+                }
+                if dup { continue }
+                als_lo[count] = lo
+                als_hi[count] = hi
+                als_mask[count] = m
+                als_cells[count][0u64] = c0.to_u8()
+                als_cells[count][1u64] = c1.to_u8()
+                als_n[count] = 2u8
+                count = count + 1u64
+            }
+        }
+    }
+
+    // Search for pivot C linked to wing A by restricted common X, and wing B by restricted common Y (X != Y),
+    // where A and B share candidate Z (Z != X, Z != Y).
+    for c_idx in 0u64..count {
+        for a_idx in 0u64..count {
+            if a_idx == c_idx { continue }
+            if (als_lo[a_idx] & als_lo[c_idx]) != 0u64 || (als_hi[a_idx] & als_hi[c_idx]) != 0u64 { continue }
+            let ac_common = als_mask[a_idx] & als_mask[c_idx]
+            if ac_common == 0u16 { continue }
+
+            // Find restricted common X between A and C
+            let x_mask: u16 = 0u16
+            let xm = ac_common
+            while xm != 0u16 {
+                let d = xm.trailing_zeros().to_u64()
+                xm = xm & (xm - 1u16)
+                if als_xy_restricted(t, als_cells[a_idx], als_n[a_idx].to_u64(), als_cells[c_idx], als_n[c_idx].to_u64(), s, d) {
+                    x_mask = x_mask | (1u16 << d.to_u16())
+                }
+            }
+            if x_mask == 0u16 { continue }
+
+            for b_idx in (a_idx + 1u64)..count {
+                if b_idx == c_idx { continue }
+                if (als_lo[b_idx] & als_lo[c_idx]) != 0u64 || (als_hi[b_idx] & als_hi[c_idx]) != 0u64 { continue }
+                if (als_lo[a_idx] & als_lo[b_idx]) != 0u64 || (als_hi[a_idx] & als_hi[b_idx]) != 0u64 { continue }
+
+                let bc_common = als_mask[b_idx] & als_mask[c_idx]
+                if bc_common == 0u16 { continue }
+
+                let ab_common = als_mask[a_idx] & als_mask[b_idx]
+                if ab_common == 0u16 { continue }
+
+                // Check if there exists X in x_mask and Y != X restricted between B and C
+                let y_mask: u16 = 0u16
+                let ym = bc_common
+                while ym != 0u16 {
+                    let d = ym.trailing_zeros().to_u64()
+                    ym = ym & (ym - 1u16)
+                    if als_xy_restricted(t, als_cells[b_idx], als_n[b_idx].to_u64(), als_cells[c_idx], als_n[c_idx].to_u64(), s, d) {
+                        y_mask = y_mask | (1u16 << d.to_u16())
+                    }
+                }
+                if y_mask == 0u16 { continue }
+
+                // Iterate explicit distinct (X in x_mask, Y in y_mask) pairs so Z is strictly distinct from both X and Y.
+                let xm2 = x_mask
+                while xm2 != 0u16 {
+                    let x = xm2.trailing_zeros().to_u64()
+                    xm2 = xm2 & (xm2 - 1u16)
+                    let ym2 = y_mask & (~(1u16 << x.to_u16()))
+                    while ym2 != 0u16 {
+                        let y = ym2.trailing_zeros().to_u64()
+                        ym2 = ym2 & (ym2 - 1u16)
+                        let used_xy = (1u16 << x.to_u16()) | (1u16 << y.to_u16())
+                        let z_cands = ab_common & (~used_xy)
+                        while z_cands != 0u16 {
+                            let z = z_cands.trailing_zeros().to_u64()
+                            z_cands = z_cands & (z_cands - 1u16)
+                            let zbit = 1u16 << z.to_u16()
+
+                            // Common peers of all Z-cells in A and all Z-cells in B
+                            let plo: u64 = 0xffffffffffffffffu64
+                            let phi: u64 = 0x1ffffu64
+                            for ia in 0u64..als_n[a_idx].to_u64() {
+                                let ca = als_cells[a_idx][ia & 3u64].to_u64() & 127u64
+                                if (s.cands[ca] & zbit) != 0u16 {
+                                    plo = plo & t.peer_lo[ca]
+                                    phi = phi & t.peer_hi[ca]
+                                }
+                            }
+                            for ib in 0u64..als_n[b_idx].to_u64() {
+                                let cb = als_cells[b_idx][ib & 3u64].to_u64() & 127u64
+                                if (s.cands[cb] & zbit) != 0u16 {
+                                    plo = plo & t.peer_lo[cb]
+                                    phi = phi & t.peer_hi[cb]
+                                }
+                            }
+                            // Exclude cells inside A, B, C
+                            plo = plo & (~(als_lo[a_idx] | als_lo[b_idx] | als_lo[c_idx]))
+                            phi = phi & (~(als_hi[a_idx] | als_hi[b_idx] | als_hi[c_idx]))
+                            if elim_digit_in_bits(t, mut s, plo, phi, z) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}

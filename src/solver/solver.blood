@@ -60,6 +60,18 @@ pub fn tech_name(id: u8) -> str {
     if id == 46u8 { return "Sue-de-Coq" }
     if id == 47u8 { return "Death Blossom" }
     if id == 48u8 { return "Bowman's Bingo" }
+    if id == 49u8 { return "Skyscraper" }
+    if id == 50u8 { return "Two-String Kite" }
+    if id == 51u8 { return "Finned Jellyfish" }
+    if id == 52u8 { return "Remote Pairs" }
+    if id == 53u8 { return "Unique Rectangle" }
+    if id == 54u8 { return "BUG+1" }
+    if id == 55u8 { return "Hidden Rectangle" }
+    if id == 56u8 { return "Avoidable Rectangle" }
+    if id == 57u8 { return "Extended Rectangle" }
+    if id == 58u8 { return "Tridagon" }
+    if id == 59u8 { return "Gurth's Theorem" }
+    if id == 60u8 { return "ALS-XY-Wing" }
     "Unknown"
 }
 
@@ -77,6 +89,9 @@ pub struct SolverState {
     // Bitmask of cells that currently have exactly 1 candidate (ready naked singles)
     singles_lo: u64
     singles_hi: u64
+    // Bitmask of initial given clue cells (used by Avoidable Rectangle & Gurth's Theorem)
+    given_lo: u64
+    given_hi: u64
     unsolved: u8
     contradiction: bool
 }
@@ -259,6 +274,8 @@ pub fn SolverState.from_grid(t: Tables, puzzle: [u8; 81]) -> SolverState {
         unit_dig: [0x1ffu16; 256]
         singles_lo: 0u64
         singles_hi: 0u64
+        given_lo: 0u64
+        given_hi: 0u64
         unsolved: 81u8
         contradiction: false
     }
@@ -271,6 +288,11 @@ pub fn SolverState.from_grid(t: Tables, puzzle: [u8; 81]) -> SolverState {
     for i in 0u64..81u64 {
         let v = puzzle[i]
         if v >= 1u8 && v <= 9u8 {
+            if i < 64u64 {
+                s.given_lo = s.given_lo | (1u64 << i)
+            } else {
+                s.given_hi = s.given_hi | (1u64 << (i - 64u64))
+            }
             place_digit(t, mut s, i, (v - 1u8).to_u64())
             if s.contradiction { return s }
         }
@@ -328,76 +350,110 @@ fn run_technique(t: Tables, mut s: SolverState, tid: u8) -> bool {
     if tid == 46u8 { return step_sue_de_coq(t, mut s) }
     if tid == 47u8 { return step_death_blossom(t, mut s) }
     if tid == 48u8 { return step_bowmans_bingo(t, mut s) }
+    if tid == 49u8 { return step_skyscraper(t, mut s) }
+    if tid == 50u8 { return step_two_string_kite(t, mut s) }
+    if tid == 51u8 { return step_finned_jellyfish(t, mut s) }
+    if tid == 52u8 { return step_remote_pairs(t, mut s) }
+    if tid == 53u8 { return step_unique_rectangle(t, mut s) }
+    if tid == 54u8 { return step_bug_plus_1(t, mut s) }
+    if tid == 55u8 { return step_hidden_rectangle(t, mut s) }
+    if tid == 56u8 { return step_avoidable_rectangle(t, mut s) }
+    if tid == 57u8 { return step_extended_rectangle(t, mut s) }
+    if tid == 58u8 { return step_tridagon(t, mut s) }
+    if tid == 59u8 { return step_gurths_theorem(t, mut s) }
+    if tid == 60u8 { return step_als_xy_wing(t, mut s) }
     false
 }
 
 pub fn num_techniques() -> u64 {
-    49u64
+    61u64
 }
 
-// Difficulty-ordered execution schedule across all 49 SudokuWiki strategies (IDs 0..48).
-// Keeps stable numeric IDs while running Finned/Franken Fish in the Fish tier and
-// Exotic patterns before Forcing Chains / Bowman's Bingo.
+// Approved human learning-order execution schedule across all 61 strategies (IDs 0..60).
+// Drives solve_human, solve_recording, browser hints (next_step), and level_of_tech via tech_rank.
+//   Easy   (rank 0..9):   Singles -> Quads
+//   Medium (rank 10..22): X-Wing, Skyscraper, 2-String Kite, Y-Wing, UR, BUG+1, Swordfish,
+//                         W-Wing, XYZ-Wing, Simple Colouring, Remote Pairs, Rect Elim, Finned X-Wing
+//   Hard   (rank 23..60): Hidden/Avoidable Rectangles, Jellyfish, WXYZ-Wing, Chains, AICs, ALSs, Exotics, Forcing
 priv fn solve_order_table() -> [u8; 64] {
     let ord = [0u8; 64]
-    // Basic (0..9)
-    ord[0u64] = 0u8
-    ord[1u64] = 1u8
-    ord[2u64] = 2u8
-    ord[3u64] = 3u8
-    ord[4u64] = 4u8
-    ord[5u64] = 5u8
-    ord[6u64] = 6u8
-    ord[7u64] = 7u8
-    ord[8u64] = 8u8
-    ord[9u64] = 9u8
-    // Bent Sets (10..17)
-    ord[10u64] = 10u8
-    ord[11u64] = 11u8
-    ord[12u64] = 12u8
-    ord[13u64] = 13u8
-    ord[14u64] = 14u8
-    ord[15u64] = 15u8
-    ord[16u64] = 16u8
-    ord[17u64] = 17u8
-    // Fish & Colouring
-    ord[18u64] = 18u8 // X-Wing Family
-    ord[19u64] = 39u8 // Finned X-Wing
-    ord[20u64] = 19u8 // Rectangle Elimination
-    ord[21u64] = 20u8 // Swordfish
-    ord[22u64] = 40u8 // Finned Swordfish
-    ord[23u64] = 41u8 // Franken Swordfish
-    ord[24u64] = 21u8 // Jellyfish
-    ord[25u64] = 22u8 // Simple Colouring
-    // Chains & Loops (23..28)
-    ord[26u64] = 23u8
-    ord[27u64] = 24u8
-    ord[28u64] = 25u8
-    ord[29u64] = 26u8
-    ord[30u64] = 27u8
-    ord[31u64] = 28u8
-    // AIC Family (29..33)
-    ord[32u64] = 29u8
-    ord[33u64] = 30u8
-    ord[34u64] = 31u8
-    ord[35u64] = 32u8
-    ord[36u64] = 33u8
-    // Exotic Patterns (before Forcing Chains)
-    ord[37u64] = 38u8 // Almost Locked Sets (Exotic)
-    ord[38u64] = 46u8 // Sue-de-Coq
-    ord[39u64] = 43u8 // Aligned Pair Exclusion
-    ord[40u64] = 47u8 // Death Blossom
-    ord[41u64] = 44u8 // Exocet
-    ord[42u64] = 45u8 // Double Exocet
-    ord[43u64] = 42u8 // Pattern Overlay
-    // Forcing Chains Subgroup (34..37)
-    ord[44u64] = 34u8
-    ord[45u64] = 35u8
-    ord[46u64] = 36u8
-    ord[47u64] = 37u8
-    // Deep Basic Lookahead
-    ord[48u64] = 48u8 // Bowman's Bingo
+    // Tier 1: Everyday Basics (Easy: rank 0..9)
+    ord[0u64] = 0u8   // Naked Single
+    ord[1u64] = 1u8   // Hidden Single
+    ord[2u64] = 2u8   // Pointing Pairs/Triples
+    ord[3u64] = 3u8   // Box/Line Reduction
+    ord[4u64] = 4u8   // Naked Pair
+    ord[5u64] = 5u8   // Hidden Pair
+    ord[6u64] = 6u8   // Naked Triple
+    ord[7u64] = 7u8   // Hidden Triple
+    ord[8u64] = 8u8   // Naked Quad
+    ord[9u64] = 9u8   // Hidden Quad
+    // Tier 2: Classic Intermediate Patterns (Medium: rank 10..22)
+    ord[10u64] = 18u8 // X-Wing
+    ord[11u64] = 49u8 // Skyscraper
+    ord[12u64] = 50u8 // Two-String Kite
+    ord[13u64] = 11u8 // Y-Wing
+    ord[14u64] = 53u8 // Unique Rectangle
+    ord[15u64] = 54u8 // BUG+1
+    ord[16u64] = 20u8 // Swordfish
+    ord[17u64] = 12u8 // W-Wing
+    ord[18u64] = 13u8 // XYZ-Wing
+    ord[19u64] = 22u8 // Simple Colouring
+    ord[20u64] = 52u8 // Remote Pairs
+    ord[21u64] = 19u8 // Rectangle Elimination
+    ord[22u64] = 39u8 // Finned X-Wing
+    // Tier 3: Advanced Human Patterns (Hard: rank 23..36)
+    ord[23u64] = 55u8 // Hidden Rectangle
+    ord[24u64] = 56u8 // Avoidable Rectangle
+    ord[25u64] = 10u8 // Chute Remote Pairs
+    ord[26u64] = 21u8 // Jellyfish
+    ord[27u64] = 40u8 // Finned Swordfish
+    ord[28u64] = 14u8 // WXYZ-Wing
+    ord[29u64] = 23u8 // XY-Chains
+    ord[30u64] = 24u8 // 3D Medusa
+    ord[31u64] = 25u8 // X-Cycles (Part 1)
+    ord[32u64] = 26u8 // X-Cycles (Part 2)
+    ord[33u64] = 28u8 // Grouped X-Cycles
+    ord[34u64] = 57u8 // Extended Rectangle
+    ord[35u64] = 51u8 // Finned Jellyfish
+    ord[36u64] = 41u8 // Franken Swordfish
+    // Tier 4: Expert / Enthusiast Only (Hard: rank 37..49)
+    ord[37u64] = 29u8 // Inference Chains (AIC)
+    ord[38u64] = 30u8 // AIC with Groups
+    ord[39u64] = 31u8 // AIC with ALSs
+    ord[40u64] = 32u8 // AIC with URs
+    ord[41u64] = 33u8 // AIC with Exotic Links
+    ord[42u64] = 15u8 // Almost Locked Pairs/Triples (ALS-XZ)
+    ord[43u64] = 38u8 // Almost Locked Sets (Exotic)
+    ord[44u64] = 60u8 // ALS-XY-Wing
+    ord[45u64] = 16u8 // Fireworks
+    ord[46u64] = 46u8 // Sue-de-Coq
+    ord[47u64] = 43u8 // Aligned Pair Exclusion
+    ord[48u64] = 17u8 // Twinned XY-Chains
+    ord[49u64] = 47u8 // Death Blossom
+    // Tier 5: Grandmaster / Solver-Only Monsters (Hard: rank 50..60)
+    ord[50u64] = 27u8 // SK Loops
+    ord[51u64] = 42u8 // Pattern Overlay
+    ord[52u64] = 44u8 // Exocet
+    ord[53u64] = 45u8 // Double Exocet
+    ord[54u64] = 58u8 // Tridagon
+    ord[55u64] = 59u8 // Gurth's Theorem
+    ord[56u64] = 34u8 // Digit Forcing Chains
+    ord[57u64] = 35u8 // Nishio Forcing Chains
+    ord[58u64] = 36u8 // Cell Forcing Chains
+    ord[59u64] = 37u8 // Unit Forcing Chains
+    ord[60u64] = 48u8 // Bowman's Bingo
     ord
+}
+
+pub fn tech_rank(id: u8) -> u64 {
+    let ord = solve_order_table()
+    for oi in 0u64..num_techniques() {
+        if ord[oi & 63u64] == id {
+            return oi
+        }
+    }
+    num_techniques()
 }
 
 @overflow(wrap)
@@ -428,6 +484,24 @@ pub fn solve_human(t: Tables, puzzle: [u8; 81], capture_tech: u8) -> SolveReport
             used_mask = used_mask | 1u64
             counts[0u64] = counts[0u64] + 1u16
             continue
+        }
+
+        if !captured && capture_tech > 0u8 && capture_tech.to_u64() < n_tech {
+            snap_grid = s.grid
+            snap_cands = s.cands
+            if run_technique(t, mut s, capture_tech) {
+                snap_after = s.cands
+                captured = true
+                let cap_u = capture_tech.to_u64() & 63u64
+                used_mask = used_mask | tech_bit(capture_tech)
+                let rk = tech_rank(capture_tech)
+                if rk > max_rank {
+                    max_rank = rk
+                    max_tech = capture_tech
+                }
+                counts[cap_u] = counts[cap_u] + 1u16
+                continue
+            }
         }
 
         let progressed = for oi in 1u64..n_tech {
@@ -484,6 +558,8 @@ pub fn SolverState.from_cands(t: Tables, grid: [u8; 81], cands: [u16; 81]) -> So
         unit_dig: [0u16; 256]
         singles_lo: 0u64
         singles_hi: 0u64
+        given_lo: 0u64
+        given_hi: 0u64
         unsolved: 0u8
         contradiction: false
     }

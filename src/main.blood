@@ -243,9 +243,11 @@ priv fn format_cands_json(c: [u16; 128]) -> str fails { std.Malformed } {
 }
 
 priv fn level_of_tech(max_tech: u8) -> str {
-    if max_tech <= 9u8 { return "easy" }
-    if max_tech <= 17u8 { return "medium" }
-    "hard"
+    let rk = tech_rank(max_tech)
+    if rk <= 7u64 { return "easy" }
+    if rk <= 22u64 { return "medium" }
+    if rk <= 43u64 { return "hard" }
+    "tough"
 }
 
 priv fn format_position_json(
@@ -342,6 +344,40 @@ pub fn find_json(target_id: u8, max_tries: u64) needs { std.sys.Stdio } fails { 
     std.sys.Stdio.write_out("{}\n")?
 }
 
+// Adds up to 12 extra givens to an Easy puzzle, keeping each given ONLY if
+// max_tech remains unchanged (so Easy stays balanced across techniques).
+@overflow(wrap)
+priv fn soften_easy_grid(t: Tables, puz: [u8; 81], sol: [u8; 81], target_max_tech: u8, mut rng: Rng) -> [u8; 81] {
+    let out = puz
+    let order = [0u8; 81]
+    for i in 0u64..81u64 {
+        order[i] = i.to_u8()
+    }
+    let i: u64 = 80u64
+    while i > 0u64 {
+        let j = rng.next_u64() % (i + 1u64)
+        let tmp = order[i]
+        order[i] = order[j]
+        order[j] = tmp
+        i = i - 1u64
+    }
+    let added: u64 = 0u64
+    for k in 0u64..81u64 {
+        if added >= 12u64 { break }
+        let idx = order[k].to_u64()
+        if out[idx] != 0u8 { continue }
+        let prev = out[idx]
+        out[idx] = sol[idx]
+        let check = solve_human(t, out, 255u8)
+        if check.solved && !check.contradiction && check.max_tech == target_max_tech {
+            added = added + 1u64
+        } else {
+            out[idx] = prev
+        }
+    }
+    out
+}
+
 @overflow(wrap)
 pub fn daily_json(day: u64, want_level: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let t = Tables.build()
@@ -353,13 +389,56 @@ pub fn daily_json(day: u64, want_level: str) needs { std.sys.Stdio } fails { std
         if !rep.solved || rep.contradiction { continue }
         let lvl = level_of_tech(rep.max_tech)
         if lvl == want_level {
-            let cap = solve_human(t, puz, rep.max_tech)
-            let line = format_position_json(rep.max_tech, rep.max_tech, level_of_tech(rep.max_tech), puz, cap.snapshot_grid, cap.final_grid, cap.snapshot_cands, cap.snapshot_after_cands)?
+            let final_puz = if want_level == "easy" {
+                soften_easy_grid(t, puz, rep.final_grid, rep.max_tech, mut rng)
+            } else {
+                puz
+            }
+            let cap = solve_human(t, final_puz, rep.max_tech)
+            let line = format_position_json(rep.max_tech, rep.max_tech, lvl, final_puz, cap.snapshot_grid, cap.final_grid, cap.snapshot_cands, cap.snapshot_after_cands)?
             std.sys.Stdio.write_out(line)?
             return
         }
     }
     std.sys.Stdio.write_out("{}\n")?
+}
+
+@overflow(wrap)
+pub fn grade_args(args: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let grids = Vec.with_capacity<str>(args.len())
+    for i in 1u64..args.len() {
+        grids.push(args[i].clone())
+    }
+    let lines = std.tasks.par_map(grids) { gstr =>
+        let (ok, puz) = parse_grid(gstr)
+        if !ok {
+            ""
+        } else {
+            let t = Tables.build()
+            let rep = solve_human(t, puz, 255u8)
+            if !rep.solved || rep.contradiction {
+                ""
+            } else {
+                let lvl = level_of_tech(rep.max_tech)
+                let final_puz = if lvl == "easy" {
+                    let rng = Rng.from_seed(rep.max_tech.to_u64() * 0x9e3779b97f4a7c15u64 ^ puz[0u64].to_u64() ^ (puz[40u64].to_u64() << 8u64))
+                    soften_easy_grid(t, puz, rep.final_grid, rep.max_tech, mut rng)
+                } else {
+                    puz
+                }
+                try {
+                    let ps = format_grid_inline(final_puz)?
+                    let ss = format_grid_inline(rep.final_grid)?
+                    "{\"puzzle\":\"${ps}\",\"solution\":\"${ss}\",\"max_tech\":${rep.max_tech},\"level\":\"${lvl}\"}\n"
+                } catch { std.Malformed { .. } => "" }
+            }
+        }
+    }
+    for line in lines {
+        if line != "" {
+            std.sys.Stdio.write_out(line)?
+        }
+    }
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
@@ -416,6 +495,12 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.
             solve_cli(args[1u64])?
             return
         }
+        if cmd == "--grade" && args.len() > 1u64 {
+            provide { std.tasks.PoolTasks } {
+                grade_args(args)?
+            }
+            return
+        }
     }
     let t = Tables.build()
     let rng = Rng.from_seed(std.perf.now_ns())
@@ -435,6 +520,8 @@ priv fn make_state_from_cands(t: Tables, cands_in: [u16; 81]) -> SolverState {
         unit_dig: [0u16; 256]
         singles_lo: 0u64
         singles_hi: 0u64
+        given_lo: 0u64
+        given_hi: 0u64
         unsolved: 0u8
         contradiction: false
     }
@@ -977,7 +1064,7 @@ test "x-wing family classic, finned/sashimi, skyscraper, and 2-string kite" {
     cs3[50u64] = 0x048u16
     cs3[23u64] = 0x088u16
     let s3 = make_state_from_cands(t, cs3)
-    assert step_x_wing_family(t, mut s3)
+    assert step_skyscraper(t, mut s3)
     assert s3.cands[13u64] == 0x020u16
     assert s3.cands[50u64] == 0x040u16
     assert s3.cands[23u64] == 0x088u16
@@ -992,7 +1079,7 @@ test "x-wing family classic, finned/sashimi, skyscraper, and 2-string kite" {
     cs4[43u64] = 0x090u16
     cs4[67u64] = 0x110u16 // (7,4) breaks row-7 Skyscraper so 2-String Kite fires
     let s4 = make_state_from_cands(t, cs4)
-    assert step_x_wing_family(t, mut s4)
+    assert step_two_string_kite(t, mut s4)
     assert s4.cands[70u64] == 0x040u16
     assert s4.cands[43u64] == 0x090u16
     assert s4.cands[67u64] == 0x110u16
@@ -1134,7 +1221,7 @@ test "jellyfish classic and finned eliminate cleanly" {
     csf[10u64] = 0x009u16
     csf[31u64] = 0x011u16
     let sf = make_state_from_cands(t, csf)
-    assert step_jellyfish(t, mut sf)
+    assert step_finned_jellyfish(t, mut sf)
     assert sf.cands[10u64] == 0x008u16
     assert sf.cands[31u64] == 0x011u16
     assert !sf.contradiction
@@ -2261,4 +2348,173 @@ test "bowmans bingo pointing pair and naked pair cascade reaches contradiction" 
     }
     assert !s.contradiction
     assert step_naked_single(t, mut s)
+}
+
+test "remote pairs eliminates pair digits from common peers of opposite-parity ends" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Chain of {1,2} (0x003): (0,0) -> (0,4) -> (4,4) -> (4,8)
+    // Opposite parity ends (0,0)=0 and (4,8)=44 share common peers (0,8)=8 and (4,0)=36.
+    cs[0u64] = 0x003u16
+    cs[4u64] = 0x003u16
+    cs[40u64] = 0x003u16
+    cs[44u64] = 0x003u16
+    cs[8u64] = 0x007u16  // {1,2,3} -> becomes {3}
+    cs[36u64] = 0x00bu16 // {1,2,4} -> becomes {4}
+    let s = make_state_from_cands(t, cs)
+    assert step_remote_pairs(t, mut s)
+    assert s.cands[8u64] == 0x004u16
+    assert s.cands[36u64] == 0x008u16
+    assert !s.contradiction
+}
+
+test "unique rectangle types 1, 2, and 4 eliminate cleanly" {
+    let t = Tables.build()
+    // Type 1: (0,0), (0,1), (3,0) are {1,2}; (3,1) is {1,2,5} (2 boxes: b0, b3)
+    let cs1 = [0u16; 81]
+    cs1[0u64] = 0x003u16
+    cs1[1u64] = 0x003u16
+    cs1[27u64] = 0x003u16
+    cs1[28u64] = 0x013u16 // {1,2,5} -> becomes {5}
+    let s1 = make_state_from_cands(t, cs1)
+    assert step_unique_rectangle(t, mut s1)
+    assert s1.cands[28u64] == 0x010u16
+    assert !s1.contradiction
+
+    // Type 2: (0,0), (0,1) are {1,2}; (3,0), (3,1) are {1,2,5}; peer (3,2) has {5,6}
+    let cs2 = [0u16; 81]
+    cs2[0u64] = 0x003u16
+    cs2[1u64] = 0x003u16
+    cs2[27u64] = 0x013u16
+    cs2[28u64] = 0x013u16
+    cs2[29u64] = 0x030u16 // {5,6} -> becomes {6}
+    let s2 = make_state_from_cands(t, cs2)
+    assert step_unique_rectangle(t, mut s2)
+    assert s2.cands[29u64] == 0x020u16
+    assert !s2.contradiction
+
+    // Type 4: (0,0),(0,1)={1,2}; (3,0)={1,2,5},(3,1)={1,2,6}; digit 1 only in (3,0),(3,1) in row 3 -> elim 2 from both
+    let cs4 = [0u16; 81]
+    cs4[0u64] = 0x003u16
+    cs4[1u64] = 0x003u16
+    cs4[27u64] = 0x013u16
+    cs4[28u64] = 0x023u16
+    cs4[29u64] = 0x00eu16 // has 2,3,4 (no 1!) so 1 is strongly linked in row 3
+    let s4 = make_state_from_cands(t, cs4)
+    assert step_unique_rectangle(t, mut s4)
+    assert s4.cands[27u64] == 0x011u16
+    assert s4.cands[28u64] == 0x021u16
+    assert !s4.contradiction
+}
+
+test "bug plus 1 isolates the 3x-occurring digit in the trivalue cell" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Minimal BUG+1 state: (0,0)={1,2,3} (bug cell), digit 3 appears 3x in r0, c0, and box 0:
+    // r0: (0,0), (0,3), (0,4); c0: (0,0), (3,0), (4,0); b0: (0,0), (1,1), (2,2).
+    cs[0u64] = 0x007u16  // {1,2,3} (bug cell)
+    cs[3u64] = 0x005u16  // {1,3}
+    cs[4u64] = 0x006u16  // {2,3}
+    cs[27u64] = 0x00cu16 // {3,4}
+    cs[36u64] = 0x014u16 // {3,5}
+    cs[10u64] = 0x024u16 // {3,6}
+    cs[20u64] = 0x044u16 // {3,7}
+    let s = make_state_from_cands(t, cs)
+    assert step_bug_plus_1(t, mut s)
+    assert s.cands[0u64] == 0x004u16 // forced to {3}
+    assert !s.contradiction
+}
+
+test "hidden rectangle eliminates opposite digit when strong links hold" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Floor at (0,0)={1,2}; opposite (3,1)={1,2,5}; (0,1)={1,2,6}; (3,0)={1,2,7}.
+    // Digit 1 has no other occurrences in row 3 or col 1 -> strong links -> eliminate 2 from (3,1).
+    cs[0u64] = 0x003u16
+    cs[1u64] = 0x023u16
+    cs[27u64] = 0x043u16
+    cs[28u64] = 0x013u16
+    let s = make_state_from_cands(t, cs)
+    assert step_hidden_rectangle(t, mut s)
+    assert s.cands[28u64] == 0x011u16
+    assert !s.contradiction
+}
+
+test "avoidable rectangle type 1 eliminates deadly completion on non-given cells" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[28u64] = 0x011u16 // {1,5} at (3,1)
+    let s = make_state_from_cands(t, cs)
+    // 3 non-given solved cells: (0,0)=1, (0,1)=2, (3,0)=2 (given_lo/hi = 0)
+    s.grid[0u64] = 1u8
+    s.grid[1u64] = 2u8
+    s.grid[27u64] = 2u8
+    assert step_avoidable_rectangle(t, mut s)
+    assert s.cands[28u64] == 0x010u16 // 1 eliminated -> {5}
+    assert !s.contradiction
+}
+
+test "extended rectangle type 1 eliminates tri digits from single roof cell" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // 2 rows (0,1) x 3 cols (0,3,6) across boxes 0,1,2 with digits {1,2,3} (0x007)
+    cs[0u64] = 0x003u16  // {1,2}
+    cs[9u64] = 0x003u16  // {1,2}
+    cs[3u64] = 0x006u16  // {2,3}
+    cs[12u64] = 0x006u16 // {2,3}
+    cs[6u64] = 0x005u16  // {1,3}
+    cs[15u64] = 0x015u16 // {1,3,5} roof -> becomes {5}
+    let s = make_state_from_cands(t, cs)
+    assert step_extended_rectangle(t, mut s)
+    assert s.cands[15u64] == 0x010u16
+    assert !s.contradiction
+}
+
+test "tridagon eliminates tri digits from single guardian cell" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Odd-parity Tridagon across boxes (band 0,1) x (stack 0,1):
+    // 3 boxes on main diagonal, last box on anti-diagonal: (3,5)=32, (4,4)=40, (5,3)=48.
+    // Guardian at (5,3)=48 has {1,2,3,5} -> becomes {5}.
+    let cells = [0u64, 10u64, 20u64, 3u64, 13u64, 23u64, 27u64, 37u64, 47u64, 32u64, 40u64, 48u64]
+    for k in 0u64..11u64 {
+        cs[cells[k]] = 0x007u16
+    }
+    cs[48u64] = 0x017u16 // {1,2,3,5} -> becomes {5}
+    let s = make_state_from_cands(t, cs)
+    assert step_tridagon(t, mut s)
+    assert s.cands[48u64] == 0x010u16
+    assert !s.contradiction
+}
+
+test "gurths theorem restricts center cell on 180-degree symmetric givens" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    cs[40u64] = 0x007u16 // {1,2,3} at center
+    let s = make_state_from_cands(t, cs)
+    // Symmetric given pair at 0 and 80 with 1 <-> 2 (neither 1 nor 2 can be the fixed center!)
+    s.grid[0u64] = 1u8
+    s.grid[80u64] = 2u8
+    s.given_lo = 1u64
+    s.given_hi = 1u64 << (80u64 - 64u64)
+    assert step_gurths_theorem(t, mut s)
+    assert s.cands[40u64] == 0x004u16 // forced to {3}
+    assert !s.contradiction
+}
+
+test "als xy wing eliminates shared Z from common peers of both wings" {
+    let t = Tables.build()
+    let cs = [0u16; 81]
+    // Pivot C: (0,0)={1,2} (size 1 ALS)
+    // Wing A: (0,4)={1,3} (shares restricted X=1 with C in row 0)
+    // Wing B: (4,0)={2,3} (shares restricted Y=2 with C in col 0)
+    // Common Z=3 between A and B -> eliminate 3 from common peer (4,4)=40
+    cs[0u64] = 0x003u16  // {1,2}
+    cs[4u64] = 0x005u16  // {1,3}
+    cs[36u64] = 0x006u16 // {2,3}
+    cs[40u64] = 0x014u16 // {3,5} -> becomes {5}
+    let s = make_state_from_cands(t, cs)
+    assert step_als_xy_wing(t, mut s)
+    assert s.cands[40u64] == 0x010u16
+    assert !s.contradiction
 }

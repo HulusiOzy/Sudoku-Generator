@@ -153,10 +153,24 @@ fn step_x_wing_family(t: Tables, mut s: SolverState) -> bool {
         if xw_classic_axis(t, mut s, d, true) { return true }
         if xw_classic_axis(t, mut s, d, false) { return true }
     }
+    false
+}
+
+// ==================== Strategy 49: Skyscraper ====================
+
+@overflow(wrap)
+fn step_skyscraper(t: Tables, mut s: SolverState) -> bool {
     for d in 0u64..9u64 {
         if xw_skyscraper_axis(t, mut s, d, true) { return true }
         if xw_skyscraper_axis(t, mut s, d, false) { return true }
     }
+    false
+}
+
+// ==================== Strategy 50: Two-String Kite ====================
+
+@overflow(wrap)
+fn step_two_string_kite(t: Tables, mut s: SolverState) -> bool {
     for d in 0u64..9u64 {
         if xw_kite(t, mut s, d) { return true }
     }
@@ -578,7 +592,12 @@ priv fn jf_finned_axis(t: Tables, mut s: SolverState, by_rows: bool) -> bool {
 
 fn step_jellyfish(t: Tables, mut s: SolverState) -> bool {
     if jf_classic_axis(t, mut s, true) { return true }
-    if jf_classic_axis(t, mut s, false) { return true }
+    jf_classic_axis(t, mut s, false)
+}
+
+// ==================== Strategy 51: Finned Jellyfish ====================
+
+fn step_finned_jellyfish(t: Tables, mut s: SolverState) -> bool {
     if jf_finned_axis(t, mut s, true) { return true }
     jf_finned_axis(t, mut s, false)
 }
