@@ -635,6 +635,7 @@ fn step_tridagon(t: Tables, mut s: SolverState) -> bool {
 
 @overflow(wrap)
 fn step_gurths_theorem(t: Tables, mut s: SolverState) -> bool {
+    if (s.given_lo | s.given_hi) == 0u64 { return false }
     // 1. Verify 180-degree rotational symmetry of the initial given positions
     for i in 0u64..40u64 {
         if is_given_cell(s, i) != is_given_cell(s, 80u64 - i) {

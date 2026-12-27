@@ -549,9 +549,9 @@ pub fn solve_human(t: Tables, puzzle: [u8; 81], capture_tech: u8) -> SolveReport
     }
 }
 
-// Rebuilds a state from a board and the small numbers still possible in its empty cells.
+// Rebuilds a state from a board, its initial givens, and the small numbers still possible in its empty cells.
 @overflow(wrap)
-pub fn SolverState.from_cands(t: Tables, grid: [u8; 81], cands: [u16; 81]) -> SolverState {
+pub fn SolverState.from_cands(t: Tables, grid: [u8; 81], cands: [u16; 81], givens: [u8; 81]) -> SolverState {
     let s = SolverState {
         grid: grid
         cands: [0u16; 128]
@@ -564,6 +564,14 @@ pub fn SolverState.from_cands(t: Tables, grid: [u8; 81], cands: [u16; 81]) -> So
         contradiction: false
     }
     for i in 0u64..81u64 {
+        let gv = givens[i]
+        if gv >= 1u8 && gv <= 9u8 {
+            if i < 64u64 {
+                s.given_lo = s.given_lo | (1u64 << i)
+            } else {
+                s.given_hi = s.given_hi | (1u64 << (i - 64u64))
+            }
+        }
         if grid[i] != 0u8 { continue }
         let m = cands[i] & 0x1ffu16
         s.unsolved = s.unsolved + 1u8
@@ -593,9 +601,11 @@ pub fn SolverState.from_cands(t: Tables, grid: [u8; 81], cands: [u16; 81]) -> So
 @overflow(wrap)
 pub fn next_step(t: Tables, mut s: SolverState) -> u8 {
     if s.unsolved == 0u8 || s.contradiction { return 255u8 }
+    let has_givens = (s.given_lo | s.given_hi) != 0u64
     let ord = solve_order_table()
     for oi in 0u64..num_techniques() {
         let id = ord[oi & 63u64]
+        if !has_givens && (id == 56u8 || id == 59u8) { continue }
         if run_technique(t, mut s, id) { return id }
     }
     255u8

@@ -2518,3 +2518,47 @@ test "als xy wing eliminates shared Z from common peers of both wings" {
     assert s.cands[40u64] == 0x010u16
     assert !s.contradiction
 }
+
+test "from_cands sets givens to block avoidable rectangle and next_step skips 56 and 59 without givens" {
+    let t = Tables.build()
+    let g = [0u8; 81]
+    g[0u64] = 1u8
+    g[1u64] = 2u8
+    g[27u64] = 2u8
+    g[80u64] = 9u8
+    let cs = [0x1ffu16; 81]
+    cs[28u64] = 0x011u16 // {1,5} at (3,1)
+
+    // With cell 0 marked given in givens, Avoidable Rectangle must NOT fire on (0,1,27,28).
+    let gv_block = [0u8; 81]
+    gv_block[0u64] = 1u8
+    let s_blocked = SolverState.from_cands(t, g, cs, gv_block)
+    assert (s_blocked.given_lo & 1u64) != 0u64
+    assert !step_avoidable_rectangle(t, mut s_blocked)
+    assert s_blocked.cands[28u64] == 0x011u16
+
+    // With only an unrelated given at 80 (in given_hi), 56 fires in next_step.
+    let gv_other = [0u8; 81]
+    gv_other[80u64] = 9u8
+    let s_fires = SolverState.from_cands(t, g, cs, gv_other)
+    assert (s_fires.given_hi & (1u64 << (80u64 - 64u64))) != 0u64
+    assert next_step(t, mut s_fires) == 56u8
+    assert s_fires.cands[28u64] == 0x010u16
+
+    // Without any givens, next_step skips 56 and 59, and step_gurths_theorem returns false.
+    let gv_none = [0u8; 81]
+    let s_no_givens = SolverState.from_cands(t, g, cs, gv_none)
+    assert (s_no_givens.given_lo | s_no_givens.given_hi) == 0u64
+    let id_ar = next_step(t, mut s_no_givens)
+    assert id_ar != 56u8 && id_ar != 59u8
+
+    let g_gurth = [0u8; 81]
+    g_gurth[0u64] = 1u8
+    g_gurth[80u64] = 2u8
+    let cs_gurth = [0x1ffu16; 81]
+    cs_gurth[40u64] = 0x007u16
+    let s_gurth = SolverState.from_cands(t, g_gurth, cs_gurth, gv_none)
+    assert !step_gurths_theorem(t, mut s_gurth)
+    let id_g = next_step(t, mut s_gurth)
+    assert id_g != 56u8 && id_g != 59u8
+}
