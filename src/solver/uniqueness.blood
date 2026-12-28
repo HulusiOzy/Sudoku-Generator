@@ -752,21 +752,20 @@ fn step_als_xy_wing(t: Tables, mut s: SolverState) -> bool {
     let count: u64 = 0u64
 
     for u in 0u64..27u64 {
-        let uc = [0u8; 9]
+        let uc = [0u8; 16]
         let nu: u64 = 0u64
         for p in 0u64..9u64 {
             let c = t.units[u & 31u64][p].to_u64() & 127u64
             let pc = s.cands[c].popcount()
             if pc >= 2u16 && pc <= 4u16 {
-                uc[nu & 7u64] = c.to_u8()
-                if nu < 9u64 { uc[nu] = c.to_u8() }
+                uc[nu & 15u64] = c.to_u8()
                 nu = nu + 1u64
             }
         }
         // Size-1 ALSs (bivalue cells)
         for i in 0u64..nu {
             if count >= 128u64 { break }
-            let c0 = uc[i].to_u64() & 127u64
+            let c0 = uc[i & 15u64].to_u64() & 127u64
             if s.cands[c0].popcount() != 2u16 { continue }
             let lo = if c0 < 64u64 { 1u64 << c0 } else { 0u64 }
             let hi = if c0 >= 64u64 { 1u64 << (c0 - 64u64) } else { 0u64 }
@@ -787,8 +786,8 @@ fn step_als_xy_wing(t: Tables, mut s: SolverState) -> bool {
         for i in 0u64..nu {
             for j in (i + 1u64)..nu {
                 if count >= 128u64 { break }
-                let c0 = uc[i].to_u64() & 127u64
-                let c1 = uc[j].to_u64() & 127u64
+                let c0 = uc[i & 15u64].to_u64() & 127u64
+                let c1 = uc[j & 15u64].to_u64() & 127u64
                 let m = s.cands[c0] | s.cands[c1]
                 if m.popcount() != 3u16 { continue }
                 let lo = (if c0 < 64u64 { 1u64 << c0 } else { 0u64 }) | (if c1 < 64u64 { 1u64 << c1 } else { 0u64 })

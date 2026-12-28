@@ -2562,3 +2562,16 @@ test "from_cands sets givens to block avoidable rectangle and next_step skips 56
     let id_g = next_step(t, mut s_gurth)
     assert id_g != 56u8 && id_g != 59u8
 }
+
+test "als_xy_wing does not clobber uc[0] when 9 cells qualify in a unit" {
+    let t = Tables.build()
+    let s_str = "8..5.2..3.75.4..8.........179.........27..........4....8...3.4..6..2...73..6..2.5"
+    let puz = [0u8; 81]
+    for i in 0u64..81u64 {
+        let ch = s_str.byte(i)
+        if ch >= 49u8 && ch <= 57u8 { puz[i] = ch - 48u8 }
+    }
+    let rep = solve_human(t, puz, 255u8)
+    assert rep.solved
+    assert !rep.contradiction
+}
