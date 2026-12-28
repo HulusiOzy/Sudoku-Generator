@@ -1,0 +1,123 @@
+namespace sudoku
+
+test "generate_full produces valid solved grids" {
+    let t = Tables.build()
+    let rng = Rng.from_seed(12345u64)
+    for _ in 0u64..100u64 {
+        let g = generate_full(t, mut rng)
+        assert is_valid_solution(g)
+        assert is_unique(t, g)
+    }
+}
+
+test "generate_minimal produces strictly unique and strictly minimal puzzles" {
+    let t = Tables.build()
+    let rng = Rng.from_seed(987654321u64)
+    for _ in 0u64..40u64 {
+        let (puz, sol, clues) = generate_minimal(t, mut rng)
+        assert is_valid_solution(sol)
+        assert clues >= 17u64 && clues <= 40u64
+        assert is_unique(t, puz)
+
+        let counted: u64 = 0u64
+        for i in 0u64..81u64 {
+            if puz[i] != 0u8 {
+                assert puz[i] == sol[i]
+                counted = counted + 1u64
+                // Removing any single clue must break uniqueness (>= 2 solutions)
+                let removed = puz
+                removed[i] = 0u8
+                assert count_solutions(t, removed, 2u32) == 2u32
+            }
+        }
+        assert counted == clues
+
+        // solve() must recover the exact original solution
+        match solve(t, puz) {
+            .Some(got) => {
+                for i in 0u64..81u64 {
+                    assert got[i] == sol[i]
+                }
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "solve and count_solutions on famous hard puzzles" {
+    let t = Tables.build()
+    // Arto Inkala's "World's Hardest Sudoku"
+    let hard = parse_grid("8..........36......7..9.2...5...7.......457.....1...3...1....68..85...1..9....4..")
+    match hard {
+        .Some(puz) => {
+            assert is_unique(t, puz)
+            assert count_solutions(t, puz, 5u32) == 1u32
+            match solve(t, puz) {
+                .Some(sol) => {
+                    assert is_valid_solution(sol)
+                    for i in 0u64..81u64 {
+                        if puz[i] != 0u8 { assert sol[i] == puz[i] }
+                    }
+                }
+                .None => { assert false }
+            }
+        }
+        .None => { assert false }
+    }
+
+    // 17-clue minimal puzzle
+    let c17 = parse_grid("000000010400000000020000000000050407008000300001090000300400200050100000000806000")
+    match c17 {
+        .Some(puz) => {
+            assert is_unique(t, puz)
+            match solve(t, puz) {
+                .Some(sol) => { assert is_valid_solution(sol) }
+                .None => { assert false }
+            }
+        }
+        .None => { assert false }
+    }
+}
+
+test "invalid and under-constrained grids" {
+    let t = Tables.build()
+    // Empty grid has many solutions; count_solutions caps at limit
+    let empty = [0u8; 81]
+    assert !is_unique(t, empty)
+    assert count_solutions(t, empty, 3u32) == 3u32
+    assert count_solutions(t, empty, 0u32) == 0u32
+
+    // Contradictory clues (two 1s in row 0)
+    let bad = [0u8; 81]
+    bad[0] = 1u8
+    bad[1] = 1u8
+    assert !is_unique(t, bad)
+    assert count_solutions(t, bad, 2u32) == 0u32
+    match solve(t, bad) {
+        .Some(_) => { assert false }
+        .None => {}
+    }
+}
+
+test "parse_grid and format_grid round-trip" {
+    let s = "53..7....6..195....98....6.8...6...34..8.3..17...2...6.6....28....419..5....8..79"
+    match parse_grid(s) {
+        .Some(g) => {
+            try {
+                let out = format_grid(g)?
+                assert out == s
+            } catch {
+                _ => { assert false }
+            }
+        }
+        .None => { assert false }
+    }
+    match parse_grid("too short") {
+        .Some(_) => { assert false }
+        .None => {}
+    }
+    match parse_grid("53..7....6..195....98....6.8...6...34..8.3..17...2...6.6....28....419..5....8..7x") {
+        .Some(_) => { assert false }
+        .None => {}
+    }
+}
