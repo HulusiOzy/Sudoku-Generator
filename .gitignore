@@ -10,3 +10,6 @@
 *.profdata
 /sudoku
 /sudoku_blood
+
+c/bench_c
+c/bench_asm
