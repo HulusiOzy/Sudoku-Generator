@@ -486,24 +486,6 @@ pub fn solve_human(t: Tables, puzzle: [u8; 81], capture_tech: u8) -> SolveReport
             continue
         }
 
-        if !captured && capture_tech > 0u8 && capture_tech.to_u64() < n_tech {
-            snap_grid = s.grid
-            snap_cands = s.cands
-            if run_technique(t, mut s, capture_tech) {
-                snap_after = s.cands
-                captured = true
-                let cap_u = capture_tech.to_u64() & 63u64
-                used_mask = used_mask | tech_bit(capture_tech)
-                let rk = tech_rank(capture_tech)
-                if rk > max_rank {
-                    max_rank = rk
-                    max_tech = capture_tech
-                }
-                counts[cap_u] = counts[cap_u] + 1u16
-                continue
-            }
-        }
-
         let progressed = for oi in 1u64..n_tech {
             let id = ord[oi & 63u64]
             let id_u = id.to_u64() & 63u64
